@@ -30,7 +30,7 @@ object Settings {
     const val SCREEN = "SCREEN HELPERS"
 
     // ----- photo -----
-    val PROCESS = Setting("process", "PROCESSING", listOf("STANDARD", "AUTO", "HDR", "NIGHT", "PORTRAIT", "RETOUCH"), PHOTO,
+    val PROCESS = Setting("process", "PROCESSING", listOf("NORMAL", "AUTO", "HDR", "NIGHT", "PORTRAIT", "RETOUCH"), PHOTO,
         "Uses Samsung's own multi-shot processing. HDR keeps bright skies and dark shadows, NIGHT stacks shots for clean low light, PORTRAIT blurs the background.")
     val FORMAT = Setting("format", "FORMAT", listOf("JPEG", "ULTRA HDR", "RAW + JPEG"), PHOTO,
         "ULTRA HDR photos glow brighter on HDR screens. RAW + JPEG also saves a DNG file with all the sensor data for editing in Lightroom or Snapseed.")

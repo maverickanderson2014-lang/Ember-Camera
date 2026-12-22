@@ -356,6 +356,29 @@ void main() {
     float g = max(length(vec2(gx, gy)) * 0.5, 0.004);
     float dist = (mh - 0.5) / g * uPxPerTexel;
     float inside = clamp(dist / 1.5 + 0.5, 0.0, 1.0);
+    // Near the edge, a spot that looks like the color just inside you (hair, fingers the
+    // finder missed) gets drawn too. This only ever grows the drawing, never shrinks it,
+    // so the real you can't peek out.
+    float near = 1.0 - smoothstep(0.7 * uPxPerTexel, 1.8 * uPxPerTexel, abs(dist));
+    if (near > 0.0) {
+      vec2 du = vec2(uPxPerTexel) / uSize;
+      float mR = texture2D(uMaskH, dispUV(uv + vec2(du.x, 0.0))).r;
+      float mL = texture2D(uMaskH, dispUV(uv - vec2(du.x, 0.0))).r;
+      float mU = texture2D(uMaskH, dispUV(uv + vec2(0.0, du.y))).r;
+      float mD = texture2D(uMaskH, dispUV(uv - vec2(0.0, du.y))).r;
+      vec2 gs = vec2(mR - mL, mU - mD);
+      if (length(gs) > 0.02) {
+        vec2 nrm = normalize(gs) * du * 2.5;
+        vec3 c0 = texture2D(uHeldRaw, uv).rgb;
+        vec3 ci = texture2D(uHeldRaw, uv + nrm).rgb;
+        vec3 co = texture2D(uHeldRaw, uv - nrm).rgb;
+        float di = length(c0 - ci);
+        float dout = length(c0 - co);
+        float byColor = clamp(0.5 + (dout - di) / (length(ci - co) + 0.04), 0.0, 1.0);
+        float trust = smoothstep(0.08, 0.25, length(ci - co));
+        inside = max(inside, byColor * near * trust * step(0.08, mh));
+      }
+    }
     // Where you are now (or are about to be) but weren't in the held drawing: show what was
     // behind you a moment ago, so the real you never peeks out of the drawing.
     float cover = smoothstep(0.10, 0.30, max(mh, mn));

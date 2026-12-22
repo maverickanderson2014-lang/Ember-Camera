@@ -328,6 +328,19 @@ class MainActivity : ComponentActivity() {
         flashBtn.setOnClickListener { cycleFlash() }
         qualityBtn.setOnClickListener {
             if (recording != null) return@setOnClickListener
+            if (!videoMode) {
+                // In photo mode this button flips through Samsung's processing modes (Night, HDR...).
+                val modes = allowedOptions(Settings.PROCESS) ?: listOf(0)
+                if (modes.size <= 1) {
+                    toast(if (extensions == null) "Still checking for Night and HDR modes…" else "Night and HDR modes aren't available on this camera")
+                    return@setOnClickListener
+                }
+                val at = modes.indexOf(Settings[Settings.PROCESS])
+                Settings.set(Settings.PROCESS, modes[(at + 1) % modes.size])
+                resetManual(); bindCamera()
+                if (Settings[Settings.PROCESS] == 3) toast("NIGHT: hold still for a moment after you tap")
+                return@setOnClickListener
+            }
             val at = qualityCycle.indexOf(qualityIndex)
             qualityIndex = qualityCycle[(at + 1) % qualityCycle.size]
             savePrefs(); refreshAll(); bindCamera()
@@ -461,8 +474,14 @@ class MainActivity : ComponentActivity() {
     private fun refreshAll() {
         val dim = Color.argb(140, 255, 255, 255)
         flashBtn.text = if (videoMode) (if (flashIndex == 2) "LIGHT ON" else "LIGHT OFF") else flashNames[flashIndex]
-        qualityBtn.text = qualityNames[qualityIndex]
-        qualityBtn.visibility = if (videoMode) View.VISIBLE else View.GONE
+        if (videoMode) {
+            qualityBtn.text = qualityNames[qualityIndex] + if (hdrVideoOn) " HDR" else ""
+            qualityBtn.setTextColor(Color.WHITE)
+        } else {
+            val on = activeExtension != ExtensionMode.NONE
+            qualityBtn.text = if (on) Settings.text(Settings.PROCESS) else "NORMAL"
+            qualityBtn.setTextColor(if (on) CORAL else dim)
+        }
         moreBtn.setTextColor(dim)
         gridView.visibility = if (Settings.on(Settings.GRID)) View.VISIBLE else View.GONE
         assistView.levelOn = Settings.on(Settings.LEVEL)
@@ -727,7 +746,7 @@ class MainActivity : ComponentActivity() {
                     Settings.set(Settings.FORMAT, 0); bindCamera(); return
                 }
                 !videoMode && activeExtension != ExtensionMode.NONE -> {
-                    toast("${Settings.text(Settings.PROCESS)} processing didn't start here, using STANDARD")
+                    toast("${Settings.text(Settings.PROCESS)} processing didn't start here, using NORMAL")
                     Settings.set(Settings.PROCESS, 0); bindCamera(); return
                 }
             }
