@@ -2,46 +2,77 @@ package app.ember.camera
 
 import java.io.File
 import java.io.RandomAccessFile
+import java.util.zip.Deflater
+import java.util.zip.Inflater
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Small black-and-white pictures (one per 1/12 second) saying where a body is.
- * Kept in a file so long videos don't fill the phone's memory.
+ * Small pictures (one per drawing tick) saying where bodies are, squeezed and kept in a file
+ * so long videos don't fill the phone's memory. Each tick holds [planes] pictures of w x h bytes.
  */
-class MaskStore(private val file: File, val w: Int, val h: Int) {
+class MaskStore(private val file: File, val w: Int, val h: Int, val planes: Int = 1) {
     private val raf = RandomAccessFile(file, "rw")
-    private val present = HashSet<Int>()
+    private val offsets = HashMap<Int, LongArray>()
+    private var end = 0L
+    private val deflater = Deflater(Deflater.BEST_SPEED)
+    private val inflater = Inflater()
+    private var packBuf = ByteArray(w * h * planes + 1024)
+    val size get() = w * h * planes
     var maxTick = -1
         private set
 
     @Synchronized
-    fun put(tick: Int, mask: ByteArray) {
-        raf.seek(tick.toLong() * w * h)
-        raf.write(mask, 0, w * h)
-        present.add(tick)
+    fun put(tick: Int, data: ByteArray) {
+        deflater.reset()
+        deflater.setInput(data, 0, size)
+        deflater.finish()
+        var n = 0
+        while (!deflater.finished()) {
+            if (n == packBuf.size) packBuf = packBuf.copyOf(packBuf.size * 2)
+            n += deflater.deflate(packBuf, n, packBuf.size - n)
+        }
+        raf.seek(end)
+        raf.write(packBuf, 0, n)
+        offsets[tick] = longArrayOf(end, n.toLong())
+        end += n
         if (tick > maxTick) maxTick = tick
     }
 
     @Synchronized
+    fun has(tick: Int) = offsets.containsKey(tick)
+
+    @Synchronized
     fun get(tick: Int): ByteArray? {
-        if (tick !in present) return null
-        val out = ByteArray(w * h)
-        raf.seek(tick.toLong() * w * h)
-        raf.readFully(out)
+        val o = offsets[tick] ?: return null
+        val packed = ByteArray(o[1].toInt())
+        raf.seek(o[0])
+        raf.readFully(packed)
+        val out = ByteArray(size)
+        inflater.reset()
+        inflater.setInput(packed)
+        var n = 0
+        while (n < size && !inflater.finished()) {
+            val got = inflater.inflate(out, n, size - n)
+            if (got == 0 && (inflater.needsInput() || inflater.needsDictionary())) break
+            n += got
+        }
         return out
     }
 
     /** The newest mask at or a little before this tick. */
-    fun atOrBefore(tick: Int): ByteArray? {
-        for (t in tick downTo max(0, tick - 3)) get(t)?.let { return it }
+    fun atOrBefore(tick: Int, back: Int = 2): ByteArray? {
+        for (t in tick downTo max(0, tick - back)) get(t)?.let { return it }
         return null
     }
 
     @Synchronized
     fun delete() {
         try { raf.close() } catch (_: Exception) {}
+        deflater.end()
+        inflater.end()
         file.delete()
     }
 }
@@ -108,7 +139,6 @@ object Tracker {
                 }
             }
             val lb = lastBox ?: break
-            // First appearance of every other track after "me" was last seen.
             val firsts = HashMap<Int, Pair<Long, FaceBox>>()
             for (s in samples) for (f in s.faces) {
                 if (f.track !in mine && f.track !in firsts) firsts[f.track] = s.timeUs to f
@@ -123,67 +153,210 @@ object Tracker {
     }
 }
 
-/** Works out which part of the "any person" mask is you, 12 times a second. */
+/** Plain picture math for masks (kept free of Android so it can be tested on a computer). */
+object MaskMath {
+
+    /**
+     * Numbers each separate blob where conf is over the line (each person, if they aren't touching).
+     * Blobs smaller than minArea are dropped. Writes 1..254 into labels. Returns how many.
+     */
+    fun label(conf: ByteArray, w: Int, h: Int, labels: ByteArray, minArea: Int, line: Int = 128): Int {
+        java.util.Arrays.fill(labels, 0)
+        val tmp = IntArray(w * h)
+        val queue = IntArray(w * h)
+        var n = 0
+        val areas = ArrayList<Int>()
+        for (start in 0 until w * h) {
+            if ((conf[start].toInt() and 0xFF) < line || tmp[start] != 0) continue
+            n++
+            var head = 0
+            var tail = 0
+            queue[tail++] = start
+            tmp[start] = n
+            while (head < tail) {
+                val p = queue[head++]
+                val x = p % w
+                val y = p / w
+                if (x > 0) tail = visit(p - 1, conf, tmp, queue, tail, n, line)
+                if (x < w - 1) tail = visit(p + 1, conf, tmp, queue, tail, n, line)
+                if (y > 0) tail = visit(p - w, conf, tmp, queue, tail, n, line)
+                if (y < h - 1) tail = visit(p + w, conf, tmp, queue, tail, n, line)
+            }
+            areas.add(tail)
+        }
+        // Renumber the blobs that are big enough, biggest first, into 1..254.
+        val order = (1..n).filter { areas[it - 1] >= minArea }.sortedByDescending { areas[it - 1] }
+        val map = IntArray(n + 1)
+        order.forEachIndexed { i, old -> map[old] = min(254, i + 1) }
+        for (i in 0 until w * h) if (tmp[i] != 0) labels[i] = map[tmp[i]].toByte()
+        return min(254, order.size)
+    }
+
+    private fun visit(q: Int, conf: ByteArray, tmp: IntArray, queue: IntArray, tail: Int, n: Int, line: Int): Int {
+        if ((conf[q].toInt() and 0xFF) < line || tmp[q] != 0) return tail
+        tmp[q] = n
+        queue[tail] = q
+        return tail + 1
+    }
+
+    /** Soft blur (a box blur, radius 1) that smooths stair steps on the edge. */
+    fun blur(src: ByteArray, w: Int, h: Int): ByteArray {
+        val tmp = IntArray(w * h)
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                val a = src[row + max(0, x - 1)].toInt() and 0xFF
+                val b = src[row + x].toInt() and 0xFF
+                val c = src[row + min(w - 1, x + 1)].toInt() and 0xFF
+                tmp[row + x] = a + 2 * b + c
+            }
+        }
+        val out = ByteArray(w * h)
+        for (y in 0 until h) {
+            val up = max(0, y - 1) * w
+            val row = y * w
+            val dn = min(h - 1, y + 1) * w
+            for (x in 0 until w) {
+                out[row + x] = ((tmp[up + x] + 2 * tmp[row + x] + tmp[dn + x] + 8) / 16).toByte()
+            }
+        }
+        return out
+    }
+
+    /** Grows the mask by r spots (keeps the softest edge), so the drawing covers you even at the edges. */
+    fun grow(src: ByteArray, w: Int, h: Int, r: Int): ByteArray {
+        if (r <= 0) return src
+        val tmp = ByteArray(w * h)
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                var m = 0
+                for (dx in -r..r) {
+                    val xx = x + dx
+                    if (xx < 0 || xx >= w) continue
+                    val v = src[row + xx].toInt() and 0xFF
+                    if (v > m) m = v
+                }
+                tmp[row + x] = m.toByte()
+            }
+        }
+        val out = ByteArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                var m = 0
+                for (dy in -r..r) {
+                    val yy = y + dy
+                    if (yy < 0 || yy >= h) continue
+                    val v = tmp[yy * w + x].toInt() and 0xFF
+                    if (v > m) m = v
+                }
+                out[y * w + x] = m.toByte()
+            }
+        }
+        return out
+    }
+
+    /** Adds a soft round spot (your head) to the mask. cx, cy, r are in mask spots. */
+    fun addDisk(mask: ByteArray, w: Int, h: Int, cx: Float, cy: Float, r: Float) {
+        if (r <= 0f) return
+        val x0 = max(0, (cx - r - 2).toInt())
+        val x1 = min(w - 1, (cx + r + 2).toInt())
+        val y0 = max(0, (cy - r - 2).toInt())
+        val y1 = min(h - 1, (cy + r + 2).toInt())
+        for (y in y0..y1) for (x in x0..x1) {
+            val d = hypot(x + 0.5f - cx, y + 0.5f - cy)
+            val v = ((r + 1f - d) * 255f).roundToInt().coerceIn(0, 255)
+            val i = y * w + x
+            if (v > (mask[i].toInt() and 0xFF)) mask[i] = v.toByte()
+        }
+    }
+
+    /** Fills spots that blinked off for just one tick: max(now, min(before, after)). */
+    fun fillBlinks(prev: ByteArray?, cur: ByteArray, next: ByteArray?): ByteArray {
+        if (prev == null || next == null) return cur
+        val out = cur.copyOf()
+        for (i in out.indices) {
+            val both = min(prev[i].toInt() and 0xFF, next[i].toInt() and 0xFF)
+            if (both > (out[i].toInt() and 0xFF)) out[i] = both.toByte()
+        }
+        return out
+    }
+
+    fun area(mask: ByteArray, line: Int = 128): Int {
+        var n = 0
+        for (b in mask) if ((b.toInt() and 0xFF) >= line) n++
+        return n
+    }
+}
+
+/**
+ * Works out which body in each tick is you, using where your face is (or, when your face
+ * isn't seen, which body overlaps where you were), then cleans up the edge.
+ * people holds 2 planes per tick: blob numbers, then how sure (0..255).
+ */
 object BodyMaker {
 
     fun build(
         people: MaskStore,
         samples: List<FaceSample>,
         meTracks: Set<Int>,
+        ticksPerSecond: Int,
         out: MaskStore,
         onProgress: (Float) -> Unit,
     ): Int {
         val w = people.w
         val h = people.h
+        val n = w * h
         val myFaces = samples.mapNotNull { s ->
             s.faces.firstOrNull { it.track in meTracks }?.let { s.timeUs to it }
         }
-        var prev: ByteArray? = null
+        val grow = max(1, min(w, h) / 220)
+        var prevRaw: ByteArray? = null
+        var curRaw: ByteArray? = null
+        var curTick = -1
+        var lastChosen: ByteArray? = null
         var made = 0
-        val labels = IntArray(w * h)
-        val queue = IntArray(w * h)
-        for (tick in 0..people.maxTick) {
-            if (people.maxTick > 0) onProgress(tick.toFloat() / people.maxTick)
-            val all = people.get(tick) ?: continue
-            val timeUs = tick * 1_000_000L / FaceFinder.TICKS_PER_SECOND
-            val face = nearestFace(myFaces, timeUs)
-            val count = label(all, w, h, labels, queue)
-            if (count == 0) { prev = null; continue }
+        var heldFor = 0
 
-            var chosen = 0
-            if (face != null) {
-                // Look just under the face (neck and chest) first, then the face itself.
-                val r = face.r * minOf(w, h)
-                val fx = face.cx * w
-                val fy = face.cy * h
-                val seeds = listOf(fx to fy + r * 1.2f, fx to fy + r * 2.2f, fx to fy, fx - r * 0.6f to fy + r * 1.5f, fx + r * 0.6f to fy + r * 1.5f)
-                for ((sx, sy) in seeds) {
-                    val x = sx.roundToInt(); val y = sy.roundToInt()
-                    if (x in 0 until w && y in 0 until h && labels[y * w + x] > 0) { chosen = labels[y * w + x]; break }
-                }
-            }
-            if (chosen == 0 && prev != null) {
-                // Face not seen right now: keep following the same body as last time.
-                val overlap = IntArray(count + 1)
-                for (i in 0 until w * h) if (prev[i] != 0.toByte() && labels[i] > 0) overlap[labels[i]]++
-                var best = 0
-                for (l in 1..count) if (overlap[l] > overlap[best]) best = l
-                if (best > 0 && overlap[best] > 0) chosen = best
-            }
-            if (chosen == 0) { prev = null; continue }
-
-            val mine = ByteArray(w * h)
-            for (i in 0 until w * h) if (labels[i] == chosen) mine[i] = 255.toByte()
-            prev = mine
-            out.put(tick, dilate(mine, w, h, 2))
+        fun emit(prev: ByteArray?, cur: ByteArray, next: ByteArray?, tick: Int) {
+            val filled = MaskMath.fillBlinks(prev, cur, next)
+            out.put(tick, MaskMath.grow(MaskMath.blur(MaskMath.blur(filled, w, h), w, h), w, h, grow))
             made++
         }
+
+        for (tick in 0..people.maxTick) {
+            if (people.maxTick > 0) onProgress(tick.toFloat() / people.maxTick)
+            val data = people.get(tick)
+            var mine: ByteArray? = null
+            if (data != null) {
+                val timeUs = tick * 1_000_000L / ticksPerSecond
+                val face = nearestFace(myFaces, timeUs, 1_000_000L / ticksPerSecond * 2 + 50_000)
+                mine = pickMine(data, w, h, face, lastChosen)
+                if (mine != null && face != null) {
+                    val s = min(w, h).toFloat()
+                    MaskMath.addDisk(mine, w, h, face.cx * w, face.cy * h, face.r * s * 1.08f)
+                }
+            }
+            if (mine == null && lastChosen != null && heldFor < 2 && data != null) {
+                // Lost you for a moment (a blurry frame): keep the last shape for a tick or two.
+                mine = lastChosen.copyOf(); heldFor++
+            } else if (mine != null) heldFor = 0
+            if (mine != null) lastChosen = mine
+
+            // Emit the tick before this one, now that we know the one after it.
+            if (curRaw != null) emit(prevRaw, curRaw, mine, curTick)
+            prevRaw = curRaw
+            curRaw = mine
+            curTick = tick
+            if (mine == null) prevRaw = null
+        }
+        curRaw?.let { emit(prevRaw, it, null, curTick) }
         return made
     }
 
-    private fun nearestFace(list: List<Pair<Long, FaceBox>>, timeUs: Long): FaceBox? {
+    private fun nearestFace(list: List<Pair<Long, FaceBox>>, timeUs: Long, within: Long): FaceBox? {
         var best: FaceBox? = null
-        var bestGap = 300_000L
+        var bestGap = within
         for ((t, f) in list) {
             val gap = kotlin.math.abs(t - timeUs)
             if (gap < bestGap) { bestGap = gap; best = f }
@@ -191,51 +364,59 @@ object BodyMaker {
         return best
     }
 
-    /** Numbers each separate blob (each person, if they aren't touching). Returns how many. */
-    private fun label(mask: ByteArray, w: Int, h: Int, labels: IntArray, queue: IntArray): Int {
-        java.util.Arrays.fill(labels, 0)
-        var n = 0
-        for (start in 0 until w * h) {
-            if (mask[start] == 0.toByte() || labels[start] != 0) continue
-            n++
-            var head = 0
-            var tail = 0
-            queue[tail++] = start
-            labels[start] = n
-            while (head < tail) {
-                val p = queue[head++]
-                val x = p % w
-                val y = p / w
-                if (x > 0) tail = visit(p - 1, mask, labels, queue, tail, n)
-                if (x < w - 1) tail = visit(p + 1, mask, labels, queue, tail, n)
-                if (y > 0) tail = visit(p - w, mask, labels, queue, tail, n)
-                if (y < h - 1) tail = visit(p + w, mask, labels, queue, tail, n)
+    /** Returns your body for this tick as a 0..255 mask, or null if you can't be found. */
+    private fun pickMine(data: ByteArray, w: Int, h: Int, face: FaceBox?, prev: ByteArray?): ByteArray? {
+        val n = w * h
+        val votes = IntArray(256)
+        if (face != null) {
+            // Look at your face and just under it (neck and chest), where your own body must be.
+            val r = face.r * min(w, h)
+            val fx = face.cx * w
+            val fy = face.cy * h
+            for (j in 0 until 7) for (i in -3..3) {
+                val x = (fx + i * r * 0.22f).roundToInt()
+                val y = (fy + (j - 1) * r * 0.35f).roundToInt()
+                if (x !in 0 until w || y !in 0 until h) continue
+                val l = data[y * w + x].toInt() and 0xFF
+                if (l != 0) votes[l] += if (j <= 1) 1 else 2
             }
         }
-        return n
-    }
-
-    private fun visit(q: Int, mask: ByteArray, labels: IntArray, queue: IntArray, tail: Int, n: Int): Int {
-        if (mask[q] == 0.toByte() || labels[q] != 0) return tail
-        labels[q] = n
-        queue[tail] = q
-        return tail + 1
-    }
-
-    /** Grows the mask a little so the drawn body covers you even while you move. */
-    private fun dilate(src: ByteArray, w: Int, h: Int, radius: Int): ByteArray {
-        var cur = src
-        repeat(radius) {
-            val next = cur.copyOf()
-            for (y in 0 until h) for (x in 0 until w) {
-                val i = y * w + x
-                if (cur[i] != 0.toByte()) continue
-                if ((x > 0 && cur[i - 1] != 0.toByte()) || (x < w - 1 && cur[i + 1] != 0.toByte()) ||
-                    (y > 0 && cur[i - w] != 0.toByte()) || (y < h - 1 && cur[i + w] != 0.toByte())
-                ) next[i] = 255.toByte()
+        var chosen = 0
+        for (l in 1..254) if (votes[l] > votes[chosen]) chosen = l
+        if (chosen == 0 && prev != null) {
+            // Face not seen right now: follow the body that overlaps where you just were.
+            val overlap = IntArray(256)
+            for (i in 0 until n) {
+                val l = data[i].toInt() and 0xFF
+                if (l != 0 && (prev[i].toInt() and 0xFF) >= 128) overlap[l]++
             }
-            cur = next
+            for (l in 1..254) if (overlap[l] > overlap[chosen]) chosen = l
+            if (overlap[chosen] < 8) chosen = 0
         }
-        return cur
+        if (chosen == 0) return null
+
+        // Your blob, plus small pieces (a hand, a foot) that sit where you just were.
+        val keep = BooleanArray(256)
+        keep[chosen] = true
+        if (prev != null) {
+            val area = IntArray(256)
+            val inPrev = IntArray(256)
+            for (i in 0 until n) {
+                val l = data[i].toInt() and 0xFF
+                if (l == 0) continue
+                area[l]++
+                if ((prev[i].toInt() and 0xFF) >= 64) inPrev[l]++
+            }
+            for (l in 1..254) {
+                if (l == chosen || area[l] == 0) continue
+                if (area[l] < area[chosen] / 2 && inPrev[l] * 10 >= area[l] * 6) keep[l] = true
+            }
+        }
+        val mine = ByteArray(n)
+        for (i in 0 until n) {
+            val l = data[i].toInt() and 0xFF
+            if (keep[l]) mine[i] = data[n + i]
+        }
+        return mine
     }
 }

@@ -168,3 +168,129 @@ class PickView(
         return true
     }
 }
+
+/**
+ * Screen helpers drawn over the preview: focus peaking and zebras (painted in the camera
+ * picture's own orientation, then turned the same way the preview is), a histogram and a level.
+ */
+class AssistView(context: Context) : View(context) {
+    var texture: android.view.TextureView? = null
+    var overlay: android.graphics.Bitmap? = null
+    var histogram: IntArray? = null
+    var levelOn = false
+    /** Which way the horizon runs across the screen, in degrees, or NaN when the phone faces up or down. */
+    var roll = Float.NaN
+    private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val histFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 255, 255, 255) }
+    private val histBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(110, 0, 0, 0) }
+    private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
+    private val dst = RectF()
+    private val m = android.graphics.Matrix()
+
+    override fun onDraw(canvas: Canvas) {
+        val d = resources.displayMetrics.density
+        val tv = texture
+        val ov = overlay
+        if (tv != null && ov != null && tv.width > 0) {
+            // TextureView draws its picture stretched to its size, then applies its transform.
+            canvas.save()
+            var x = 0f
+            var y = 0f
+            var v: View? = tv
+            while (v != null && v !== this.parent) {
+                x += v.left; y += v.top
+                v = v.parent as? View
+            }
+            canvas.translate(x - left, y - top)
+            tv.getTransform(m)
+            canvas.concat(m)
+            dst.set(0f, 0f, tv.width.toFloat(), tv.height.toFloat())
+            canvas.drawBitmap(ov, null, dst, bmpPaint)
+            canvas.restore()
+        }
+        histogram?.let { h ->
+            val w = 112f * d
+            val hh = 50f * d
+            val x0 = 12f * d
+            val y0 = height - hh - 12f * d
+            canvas.drawRoundRect(x0 - 4 * d, y0 - 4 * d, x0 + w + 4 * d, y0 + hh + 4 * d, 8 * d, 8 * d, histBg)
+            val max = (h.maxOrNull() ?: 1).coerceAtLeast(1)
+            val bw = w / h.size
+            for (i in h.indices) {
+                val v = (h[i].toFloat() / max).coerceAtMost(1f) * hh
+                histFill.color = if ((i == 0 || i == h.size - 1) && h[i] > max * 0.15f) CORAL else Color.argb(200, 255, 255, 255)
+                canvas.drawRect(x0 + i * bw, y0 + hh - v, x0 + (i + 1) * bw, y0 + hh, histFill)
+            }
+        }
+        if (levelOn && !roll.isNaN()) {
+            val cx = width / 2f
+            val cy = height / 2f
+            val len = min(width, height) * 0.22f
+            val straight = Math.round(roll / 90f) * 90f
+            val ok = kotlin.math.abs(roll - straight) < 1f
+            line.color = if (ok) CORAL else Color.argb(220, 255, 255, 255)
+            line.strokeWidth = 2f * d
+            // Short fixed ticks show where straight is; the long line follows the real horizon.
+            canvas.save()
+            canvas.rotate(straight, cx, cy)
+            canvas.drawLine(cx - len - 18 * d, cy, cx - len - 6 * d, cy, line)
+            canvas.drawLine(cx + len + 6 * d, cy, cx + len + 18 * d, cy, line)
+            canvas.restore()
+            canvas.save()
+            canvas.rotate(roll, cx, cy)
+            canvas.drawLine(cx - len, cy, cx + len, cy, line)
+            canvas.restore()
+        }
+    }
+}
+
+/** Works out peaking, zebras and the histogram from a small copy of the preview. */
+object Assist {
+    class Result(val overlay: android.graphics.Bitmap?, val histogram: IntArray?)
+
+    fun analyze(src: android.graphics.Bitmap, peaking: Boolean, zebras: Boolean, histo: Boolean, phase: Int, reuse: android.graphics.Bitmap?): Result {
+        val w = src.width
+        val h = src.height
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        val lum = IntArray(w * h)
+        val hist = if (histo) IntArray(64) else null
+        for (i in px.indices) {
+            val c = px[i]
+            val l = (((c shr 16) and 0xFF) * 54 + ((c shr 8) and 0xFF) * 183 + (c and 0xFF) * 19) shr 8
+            lum[i] = l
+            hist?.let { it[l shr 2]++ }
+        }
+        var overlay: android.graphics.Bitmap? = null
+        if (peaking || zebras) {
+            val out = IntArray(w * h)
+            if (peaking) {
+                // Strong edges only: the threshold follows how much detail the scene has.
+                val mags = IntArray(w * h)
+                var sum = 0L
+                var count = 0
+                for (y in 1 until h - 1) for (x in 1 until w - 1) {
+                    val i = y * w + x
+                    val gx = lum[i - w + 1] + 2 * lum[i + 1] + lum[i + w + 1] - lum[i - w - 1] - 2 * lum[i - 1] - lum[i + w - 1]
+                    val gy = lum[i + w - 1] + 2 * lum[i + w] + lum[i + w + 1] - lum[i - w - 1] - 2 * lum[i - w] - lum[i - w + 1]
+                    val g = kotlin.math.abs(gx) + kotlin.math.abs(gy)
+                    mags[i] = g
+                    sum += g; count++
+                }
+                val mean = if (count > 0) sum / count else 0
+                val line = maxOf(140L, mean * 5).toInt()
+                for (i in mags.indices) if (mags[i] > line) out[i] = Color.argb(230, 255, 60, 60)
+            }
+            if (zebras) {
+                for (y in 0 until h) for (x in 0 until w) {
+                    val i = y * w + x
+                    if (lum[i] >= 247 && ((x + y + phase) / 3) % 2 == 0) out[i] = Color.argb(170, 255, 255, 255)
+                }
+            }
+            val bmp = reuse?.takeIf { it.width == w && it.height == h } ?: android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+            bmp.setPixels(out, 0, w, 0, 0, w, h)
+            overlay = bmp
+        }
+        return Result(overlay, hist)
+    }
+}

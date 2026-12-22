@@ -17,6 +17,7 @@ import androidx.media3.effect.GlShaderProgram
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
@@ -32,8 +33,12 @@ import kotlin.math.min
 /** Everything the video effect needs to know. */
 class VideoPlan(
     val look: Look,
-    val faces: FaceTimeline?,     // where to draw the coral circles
-    val body: MaskStore?,         // where "you" are, for the choppy 2D drawing
+    val faces: FaceTimeline?,     // faces that get a circle that follows them smoothly
+    val myFaces: FaceTimeline?,   // your face: its circle moves with your choppy drawing
+    val body: MaskStore?,         // where "you" are, bodyRate times a second
+    val bodyRate: Int,
+    val style: BodyStyle,
+    val outline: Float,           // outline width as a share of the short side (0 = no outline)
     val rotation: Int,
     val displayW: Int,
     val displayH: Int,
@@ -51,25 +56,36 @@ class LookShaderProgram(private val plan: VideoPlan, private val useHdr: Boolean
 
     private val look = plan.look
     private val program = GlProgram(VERTEX, FRAGMENT)
-    private val toon: GlProgram? = if (plan.body != null) GlProgram(VERTEX, TOON) else null
+    private val toon: GlProgram? = if (plan.body != null) GlProgram(VERTEX, plan.style.shader) else null
+    private val copy: GlProgram? = if (plan.body != null) GlProgram(VERTEX, COPY) else null
     private var width = 1
     private var height = 1
     private var turn = 0
-    private var maskTex = 0
-    private var heldTex = 0
-    private var heldFbo = 0
+    private var maskHeld = 0
+    private var maskNext = 0
+    private var heldToonTex = 0
+    private var heldToonFbo = 0
+    private var heldRawTex = 0
+    private var heldRawFbo = 0
     private var lastTick = Int.MIN_VALUE
+    private var nextLoaded = Int.MIN_VALUE
     private var bodyReady = false
+    private var heldTimeUs = 0L
     private var maskBuffer: ByteBuffer? = null
 
     init {
-        program.setBufferAttribute("aFramePosition", GlUtil.getNormalizedCoordinateBounds(), GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE)
-        toon?.setBufferAttribute("aFramePosition", GlUtil.getNormalizedCoordinateBounds(), GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE)
-        // A 1x1 empty mask so the shader always has something to read.
+        for (p in listOfNotNull(program, toon, copy)) {
+            p.setBufferAttribute("aFramePosition", GlUtil.getNormalizedCoordinateBounds(), GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE)
+        }
+        maskHeld = newMaskTexture()
+        maskNext = newMaskTexture()
+    }
+
+    /** A mask texture that starts as a 1x1 empty picture, so the shader always has something to read. */
+    private fun newMaskTexture(): Int {
         val ids = IntArray(1)
         GLES20.glGenTextures(1, ids, 0)
-        maskTex = ids[0]
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[0])
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
@@ -77,6 +93,16 @@ class LookShaderProgram(private val plan: VideoPlan, private val useHdr: Boolean
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
         val empty = ByteBuffer.allocateDirect(1).order(ByteOrder.nativeOrder())
         GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, 1, 1, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, empty)
+        return ids[0]
+    }
+
+    private fun upload(tex: Int, mask: ByteArray, w: Int, h: Int) {
+        val buf = maskBuffer?.takeIf { it.capacity() >= w * h }
+            ?: ByteBuffer.allocateDirect(w * h).order(ByteOrder.nativeOrder()).also { maskBuffer = it }
+        buf.clear(); buf.put(mask, 0, w * h); buf.position(0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w, h, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, buf)
     }
 
     override fun configure(inputWidth: Int, inputHeight: Int): Size {
@@ -86,11 +112,16 @@ class LookShaderProgram(private val plan: VideoPlan, private val useHdr: Boolean
             if (plan.rotation == 270) 270 else 90
         } else 0
         if (plan.body != null) {
-            if (heldFbo != 0) GlUtil.deleteFbo(heldFbo)
-            if (heldTex != 0) GlUtil.deleteTexture(heldTex)
-            heldTex = GlUtil.createTexture(inputWidth, inputHeight, useHdr)
-            heldFbo = GlUtil.createFboForTexture(heldTex)
+            if (heldToonFbo != 0) GlUtil.deleteFbo(heldToonFbo)
+            if (heldToonTex != 0) GlUtil.deleteTexture(heldToonTex)
+            if (heldRawFbo != 0) GlUtil.deleteFbo(heldRawFbo)
+            if (heldRawTex != 0) GlUtil.deleteTexture(heldRawTex)
+            heldToonTex = GlUtil.createTexture(inputWidth, inputHeight, useHdr)
+            heldToonFbo = GlUtil.createFboForTexture(heldToonTex)
+            heldRawTex = GlUtil.createTexture(inputWidth, inputHeight, useHdr)
+            heldRawFbo = GlUtil.createFboForTexture(heldRawTex)
             lastTick = Int.MIN_VALUE
+            nextLoaded = Int.MIN_VALUE
         }
         return Size(inputWidth, inputHeight)
     }
@@ -107,39 +138,47 @@ class LookShaderProgram(private val plan: VideoPlan, private val useHdr: Boolean
         p.setFloatsUniform("uHigh", look.highlightTint)
     }
 
+    private fun drawInto(fbo: Int, p: GlProgram, inputTexId: Int, tick: Int) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+        GLES20.glViewport(0, 0, width, height)
+        p.use()
+        p.setSamplerTexIdUniform("uTex", inputTexId, 0)
+        p.setFloatsUniform("uSize", floatArrayOf(width.toFloat(), height.toFloat()))
+        p.setFloatUniform("uTick", (tick % 97).toFloat())
+        setGrade(p)
+        p.bindAttributesAndUniforms()
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
     /**
-     * 12 times a second: draw this frame as a cartoon into a held picture and load
-     * the mask of where you are. Between those moments the drawing stays frozen,
-     * which gives the choppy, drawn-on-twos look.
+     * bodyRate times a second: draw this frame as a drawing into a held picture, keep a copy of
+     * the real frame, and load the masks of where you are now and where you'll be next.
+     * Between those moments the drawing stays frozen (the choppy, drawn-on-twos look).
      */
-    private fun updateBody(inputTexId: Int, seconds: Float) {
+    private fun updateBody(inputTexId: Int, presentationTimeUs: Long) {
         val body = plan.body ?: return
-        val tick = floor(seconds * FaceFinder.TICKS_PER_SECOND).toInt()
+        val tick = (presentationTimeUs * plan.bodyRate / 1_000_000L).toInt()
         if (tick == lastTick) return
+        val wasNext = nextLoaded
         lastTick = tick
-        val mask = body.atOrBefore(tick)
-        if (mask == null) { bodyReady = false; return }
+        heldTimeUs = tick * 1_000_000L / plan.bodyRate
+        val held = body.atOrBefore(tick)
+        if (held == null) { bodyReady = false; return }
+        if (wasNext == tick) {
+            // The "next" mask we already loaded is now the held one.
+            val t = maskHeld; maskHeld = maskNext; maskNext = t
+        } else {
+            upload(maskHeld, held, body.w, body.h)
+        }
+        upload(maskNext, body.get(tick + 1) ?: held, body.w, body.h)
+        nextLoaded = tick + 1
 
-        val buf = maskBuffer ?: ByteBuffer.allocateDirect(body.w * body.h).order(ByteOrder.nativeOrder()).also { maskBuffer = it }
-        buf.clear(); buf.put(mask); buf.position(0)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex)
-        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
-        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, body.w, body.h, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, buf)
-
-        val t = toon ?: return
         val fb = IntArray(1)
         val vp = IntArray(4)
         GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, fb, 0)
         GLES20.glGetIntegerv(GLES20.GL_VIEWPORT, vp, 0)
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, heldFbo)
-        GLES20.glViewport(0, 0, width, height)
-        t.use()
-        t.setSamplerTexIdUniform("uTex", inputTexId, 0)
-        t.setFloatsUniform("uSize", floatArrayOf(width.toFloat(), height.toFloat()))
-        t.setFloatUniform("uTick", (tick % 97).toFloat())
-        setGrade(t)
-        t.bindAttributesAndUniforms()
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        toon?.let { drawInto(heldToonFbo, it, inputTexId, tick) }
+        copy?.let { drawInto(heldRawFbo, it, inputTexId, tick) }
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fb[0])
         GLES20.glViewport(vp[0], vp[1], vp[2], vp[3])
         bodyReady = true
@@ -147,12 +186,14 @@ class LookShaderProgram(private val plan: VideoPlan, private val useHdr: Boolean
 
     override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
         val seconds = presentationTimeUs / 1_000_000f
-        updateBody(inputTexId, seconds)
+        updateBody(inputTexId, presentationTimeUs)
 
         program.use()
         program.setSamplerTexIdUniform("uTex", inputTexId, 0)
-        program.setSamplerTexIdUniform("uHeld", if (heldTex != 0) heldTex else inputTexId, 1)
-        program.setSamplerTexIdUniform("uMask", maskTex, 2)
+        program.setSamplerTexIdUniform("uHeldToon", if (heldToonTex != 0) heldToonTex else inputTexId, 1)
+        program.setSamplerTexIdUniform("uHeldRaw", if (heldRawTex != 0) heldRawTex else inputTexId, 2)
+        program.setSamplerTexIdUniform("uMaskH", maskHeld, 3)
+        program.setSamplerTexIdUniform("uMaskN", maskNext, 4)
         program.setFloatsUniform("uSize", floatArrayOf(width.toFloat(), height.toFloat()))
         program.setFloatUniform("uTime", seconds % 97f)
         program.setFloatUniform("uGrain", look.grain)
@@ -160,12 +201,20 @@ class LookShaderProgram(private val plan: VideoPlan, private val useHdr: Boolean
         program.setFloatUniform("uTurn", when (turn) { 90 -> 1f; 270 -> 2f; else -> 0f })
         val body = plan.body
         program.setFloatsUniform("uMaskTexel", if (body != null) floatArrayOf(1f / body.w, 1f / body.h) else floatArrayOf(1f, 1f))
+        val short = min(width, height).toFloat()
+        program.setFloatUniform("uPxPerTexel", if (body != null) short / min(body.w, body.h) else 1f)
+        program.setFloatUniform("uLineW", plan.outline * short)
+        program.setFloatsUniform("uLineColor", plan.style.lineColor)
+        program.setFloatUniform("uGlow", plan.style.glow)
         setGrade(program)
 
-        // The circle's shape is redrawn 8 times a second for a choppy, hand-drawn feel,
-        // while its position follows the face smoothly so nothing slips out.
+        // The circle's shape is redrawn 8 times a second for a choppy, hand-drawn feel.
+        // Other people's circles follow their faces smoothly so nothing slips out;
+        // your circle moves with your drawing, so it always sits on the drawn head.
         val boil = floor(seconds * 8f)
-        val list = plan.faces?.let { FaceFinder.biggestFirst(it.facesAt(presentationTimeUs)) } ?: emptyList()
+        val list = ArrayList<FaceBox>()
+        plan.faces?.let { list.addAll(FaceFinder.biggestFirst(it.facesAt(presentationTimeUs))) }
+        plan.myFaces?.let { list.addAll(0, it.facesAt(if (bodyReady) heldTimeUs else presentationTimeUs)) }
         for (i in 0 until 6) {
             val f = list.getOrNull(i)
             val v = if (f == null) floatArrayOf(0f, 0f, 0f, 0f) else toPixels(f, (boil * 1.37f + i * 7.31f) % 89f)
@@ -191,9 +240,12 @@ class LookShaderProgram(private val plan: VideoPlan, private val useHdr: Boolean
         super.release()
         program.delete()
         toon?.delete()
-        if (heldFbo != 0) GlUtil.deleteFbo(heldFbo)
-        if (heldTex != 0) GlUtil.deleteTexture(heldTex)
-        GLES20.glDeleteTextures(1, intArrayOf(maskTex), 0)
+        copy?.delete()
+        if (heldToonFbo != 0) GlUtil.deleteFbo(heldToonFbo)
+        if (heldToonTex != 0) GlUtil.deleteTexture(heldToonTex)
+        if (heldRawFbo != 0) GlUtil.deleteFbo(heldRawFbo)
+        if (heldRawTex != 0) GlUtil.deleteTexture(heldRawTex)
+        GLES20.glDeleteTextures(2, intArrayOf(maskHeld, maskNext), 0)
     }
 
     companion object {
@@ -206,104 +258,37 @@ void main() {
 }
 """
 
-        private const val GRADE = """
-uniform float uExposure;
-uniform float uWarmth;
-uniform float uContrast;
-uniform float uSat;
-uniform float uLift;
-uniform float uWhite;
-uniform float uVig;
-uniform vec3 uShadow;
-uniform vec3 uHigh;
-
-float h1(float n) { return fract(sin(n) * 43758.5453); }
-float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
-
-vec3 grade(vec3 c, vec2 uv) {
-  c *= uExposure;
-  c.r *= 1.0 + uWarmth * 0.08;
-  c.b *= 1.0 - uWarmth * 0.08;
-  c = clamp(c, 0.0, 1.0);
-  c = mix(c, c * c * (3.0 - 2.0 * c), uContrast);
-  float l = luma(c);
-  c = mix(vec3(l), c, uSat);
-  float sw = 1.0 - smoothstep(0.0, 0.6, l);
-  float hw = smoothstep(0.4, 1.0, l);
-  c += uShadow * sw + uHigh * hw;
-  c = uLift + clamp(c, 0.0, 1.0) * (uWhite - uLift);
-  float d = length((uv - 0.5) * 1.41421);
-  c *= 1.0 - uVig * smoothstep(0.45, 1.0, d);
-  return c;
-}
-"""
-
-        /** Turns a frame into a comic-book drawing: flat color bands, ink lines, halftone dots. */
-        const val TOON = """#version 100
+        /** The real frame with only the look on it (kept to fill in behind you). */
+        const val COPY = """#version 100
 precision highp float;
 uniform sampler2D uTex;
 uniform vec2 uSize;
 uniform float uTick;
 varying vec2 vTexSamplingCoord;
-""" + GRADE + """
-float lumAt(vec2 p) { return luma(texture2D(uTex, p).rgb); }
-
+""" + GRADE_GLSL + """
 void main() {
   vec2 uv = vTexSamplingCoord;
-  float k = max(1.0, min(uSize.x, uSize.y) / 720.0);
-  vec2 o = k / uSize;
-  // Slightly misaligned color layers, like comic book printing.
-  vec3 base = vec3(
-    texture2D(uTex, uv + vec2(o.x * 1.5, 0.0)).r,
-    texture2D(uTex, uv).g,
-    texture2D(uTex, uv - vec2(o.x * 1.5, 0.0)).b);
-  base = grade(base, uv);
-  float l = luma(base);
-  // Flat color bands with soft steps.
-  float bands = 4.0;
-  float lb = l * bands + 0.3;
-  float lq = min(1.0, (floor(lb) + smoothstep(0.4, 0.6, fract(lb))) / bands);
-  vec3 col = base * (max(lq, 0.04) / max(l, 0.04));
-  col = clamp(mix(vec3(luma(col)), col, 1.35), 0.0, 1.0);
-  // Halftone dots in the shadows.
-  vec2 px = uv * uSize;
-  float cell = max(4.0, min(uSize.x, uSize.y) / 150.0);
-  float a = 0.785398;
-  vec2 q = vec2(cos(a) * px.x - sin(a) * px.y, sin(a) * px.x + cos(a) * px.y) / cell
-         + vec2(h1(uTick), h1(uTick + 3.0));
-  vec2 f = fract(q) - 0.5;
-  float shade = smoothstep(0.6, 0.1, l);
-  float rad = 0.5 * sqrt(shade);
-  float dotA = (1.0 - smoothstep(rad - 0.08, rad + 0.08, length(f))) * step(0.02, shade);
-  col *= 1.0 - 0.35 * dotA;
-  // Ink lines where the picture has edges.
-  float tl = lumAt(uv + o * vec2(-1.0, 1.0));
-  float tc = lumAt(uv + o * vec2(0.0, 1.0));
-  float tr = lumAt(uv + o * vec2(1.0, 1.0));
-  float ml = lumAt(uv + o * vec2(-1.0, 0.0));
-  float mr = lumAt(uv + o * vec2(1.0, 0.0));
-  float bl = lumAt(uv + o * vec2(-1.0, -1.0));
-  float bc = lumAt(uv + o * vec2(0.0, -1.0));
-  float br = lumAt(uv + o * vec2(1.0, -1.0));
-  float gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
-  float gy = (tl + 2.0 * tc + tr) - (bl + 2.0 * bc + br);
-  float ink = smoothstep(0.22, 0.45, sqrt(gx * gx + gy * gy));
-  col = mix(col, vec3(0.06, 0.05, 0.08), ink);
-  gl_FragColor = vec4(col, 1.0);
+  gl_FragColor = vec4(grade(texture2D(uTex, uv).rgb, uv), 1.0);
 }
 """
 
         const val FRAGMENT = """#version 100
 precision highp float;
 uniform sampler2D uTex;
-uniform sampler2D uHeld;
-uniform sampler2D uMask;
+uniform sampler2D uHeldToon;
+uniform sampler2D uHeldRaw;
+uniform sampler2D uMaskH;
+uniform sampler2D uMaskN;
 uniform vec2 uSize;
 uniform float uTime;
 uniform float uGrain;
 uniform float uBody;
 uniform float uTurn;
 uniform vec2 uMaskTexel;
+uniform float uPxPerTexel;
+uniform float uLineW;
+uniform vec3 uLineColor;
+uniform float uGlow;
 uniform vec4 uF0;
 uniform vec4 uF1;
 uniform vec4 uF2;
@@ -311,25 +296,16 @@ uniform vec4 uF3;
 uniform vec4 uF4;
 uniform vec4 uF5;
 varying vec2 vTexSamplingCoord;
-""" + GRADE + """
+""" + GRADE_GLSL + """
 const vec3 CORAL = vec3(0.851, 0.467, 0.341);
 const vec3 INK = vec3(0.70, 0.33, 0.22);
-const vec3 LINE = vec3(0.06, 0.05, 0.08);
 
-float hash2(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
-}
-
-// Frame position -> upright picture position (0..1, y going down), where the mask lives.
+// Frame position -> upright picture position (0..1, y going down), where the masks live.
 vec2 dispUV(vec2 uv) {
   if (uTurn > 1.5) return vec2(1.0 - uv.y, 1.0 - uv.x);
   if (uTurn > 0.5) return vec2(uv.y, uv.x);
   return vec2(uv.x, 1.0 - uv.y);
 }
-
-float maskAt(vec2 d) { return smoothstep(0.3, 0.7, texture2D(uMask, d).r); }
 
 vec3 face(vec3 col, vec4 f, vec2 px) {
   if (f.z < 0.5) return col;
@@ -370,17 +346,28 @@ void main() {
   vec3 c = grade(src.rgb, uv);
   vec2 px = uv * uSize;
 
-  // You, drawn in choppy 2D (only where the mask says you are).
-  vec2 d = dispUV(uv);
-  float m = maskAt(d) * uBody;
-  vec3 held = texture2D(uHeld, uv).rgb;
-  float sx = uMaskTexel.x * 1.5;
-  float sy = uMaskTexel.y * 1.5;
-  float mn = min(min(maskAt(d + vec2(sx, 0.0)), maskAt(d - vec2(sx, 0.0))),
-                 min(maskAt(d + vec2(0.0, sy)), maskAt(d - vec2(0.0, sy))));
-  float outline = clamp((m - mn * uBody) * 2.0, 0.0, 1.0);
-  c = mix(c, held, m);
-  c = mix(c, LINE, outline);
+  if (uBody > 0.5) {
+    vec2 d = dispUV(uv);
+    float mh = texture2D(uMaskH, d).r;
+    float mn = texture2D(uMaskN, d).r;
+    // How far (in screen pixels) this spot is from the edge of your held drawing; + is inside.
+    float gx = texture2D(uMaskH, d + vec2(uMaskTexel.x, 0.0)).r - texture2D(uMaskH, d - vec2(uMaskTexel.x, 0.0)).r;
+    float gy = texture2D(uMaskH, d + vec2(0.0, uMaskTexel.y)).r - texture2D(uMaskH, d - vec2(0.0, uMaskTexel.y)).r;
+    float g = max(length(vec2(gx, gy)) * 0.5, 0.004);
+    float dist = (mh - 0.5) / g * uPxPerTexel;
+    float inside = clamp(dist / 1.5 + 0.5, 0.0, 1.0);
+    // Where you are now (or are about to be) but weren't in the held drawing: show what was
+    // behind you a moment ago, so the real you never peeks out of the drawing.
+    float cover = smoothstep(0.10, 0.30, max(mh, mn));
+    c = mix(c, texture2D(uHeldRaw, uv).rgb, cover * (1.0 - inside));
+    c = mix(c, texture2D(uHeldToon, uv).rgb, inside);
+    if (uLineW > 0.0) {
+      float lw2 = uLineW * 0.5;
+      float line = (1.0 - smoothstep(lw2 - 0.8, lw2 + 0.8, abs(dist))) * step(0.02, mh);
+      c = mix(c, uLineColor, line);
+      c += uLineColor * uGlow * 0.6 * exp(-abs(dist) / (uLineW * 2.5)) * step(0.02, max(mh, mn));
+    }
+  }
 
   c = face(c, uF0, px);
   c = face(c, uF1, px);
@@ -439,7 +426,11 @@ object VideoProcessor {
                         }
                     })
                     .build()
-                transformer.start(edited, output.absolutePath)
+                // Our drawing math is made for normal (SDR) video, so HDR clips are turned into SDR here.
+                val composition = Composition.Builder(EditedMediaItemSequence(edited))
+                    .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
+                    .build()
+                transformer.start(composition, output.absolutePath)
                 val holder = ProgressHolder()
                 main.post(object : Runnable {
                     override fun run() {

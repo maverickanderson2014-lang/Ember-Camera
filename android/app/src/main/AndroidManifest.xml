@@ -12,6 +12,10 @@
         android:largeHeap="true"
         android:allowBackup="false"
         android:theme="@style/Theme.Ember">
+        <!-- Lets Google Play download the full-body finder when Ember is installed. -->
+        <meta-data
+            android:name="com.google.mlkit.vision.DEPENDENCIES"
+            android:value="subject_segment" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

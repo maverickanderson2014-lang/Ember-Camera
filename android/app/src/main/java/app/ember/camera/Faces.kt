@@ -2,6 +2,7 @@ package app.ember.camera
 
 import android.graphics.Bitmap
 import android.graphics.Rect
+import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaExtractor
@@ -17,11 +18,15 @@ import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.SegmentationMask
 import com.google.mlkit.vision.segmentation.Segmenter
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmenter
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * One face, in the upright picture. cx and cy are 0..1 across and down.
@@ -99,15 +104,72 @@ class FaceTimeline(val samples: List<FaceSample>, val displayW: Int, val display
 /** Everything one pass through a video found. */
 class ScanResult(
     val timeline: FaceTimeline,
-    val people: MaskStore?,   // where any person is, 12 times a second
+    val people: MaskStore?,   // per tick: blob numbers + how sure, where any person is
     val displayW: Int,
     val displayH: Int,
+    val usedFullBody: Boolean,
 )
+
+/** Turns a decoded video picture (YUV, 8 or 10 bit) into a small upright color picture. */
+object Yuv {
+    private const val P010 = 54 // ImageFormat.YCBCR_P010
+
+    fun toUpright(image: Image, rotation: Int, outW: Int, outH: Int, out: IntArray) {
+        val crop = image.cropRect
+        val rw = crop.width()
+        val rh = crop.height()
+        val sideways = rotation == 90 || rotation == 270
+        val uw = if (sideways) rh else rw
+        val uh = if (sideways) rw else rh
+        val hi = if (image.format == P010) 1 else 0
+        val yP = image.planes[0]
+        val uP = image.planes[1]
+        val vP = image.planes[2]
+        val yB = yP.buffer
+        val uB = uP.buffer
+        val vB = vP.buffer
+        val yRow = yP.rowStride
+        val yPix = yP.pixelStride
+        val uRow = uP.rowStride
+        val uPix = uP.pixelStride
+        val vRow = vP.rowStride
+        val vPix = vP.pixelStride
+        val yLim = yB.limit() - 1
+        val uLim = uB.limit() - 1
+        val vLim = vB.limit() - 1
+        for (oy in 0 until outH) {
+            val uy = min(uh - 1, ((oy + 0.5f) * uh / outH).toInt())
+            for (ox in 0 until outW) {
+                val ux = min(uw - 1, ((ox + 0.5f) * uw / outW).toInt())
+                var rx: Int
+                var ry: Int
+                when (rotation) {
+                    90 -> { rx = uy; ry = rh - 1 - ux }
+                    180 -> { rx = rw - 1 - ux; ry = rh - 1 - uy }
+                    270 -> { rx = rw - 1 - uy; ry = ux }
+                    else -> { rx = ux; ry = uy }
+                }
+                rx += crop.left
+                ry += crop.top
+                val yv = (yB.get(min(yLim, ry * yRow + rx * yPix + hi)).toInt() and 0xFF) - 16
+                val cu = (uB.get(min(uLim, (ry / 2) * uRow + (rx / 2) * uPix + hi)).toInt() and 0xFF) - 128
+                val cv = (vB.get(min(vLim, (ry / 2) * vRow + (rx / 2) * vPix + hi)).toInt() and 0xFF) - 128
+                val c = 298 * yv + 128
+                val r = clamp((c + 459 * cv) shr 8)
+                val g = clamp((c - 55 * cu - 136 * cv) shr 8)
+                val b = clamp((c + 541 * cu) shr 8)
+                out[oy * outW + ox] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+    }
+
+    private fun clamp(v: Int) = if (v < 0) 0 else if (v > 255) 255 else v
+}
 
 object FaceFinder {
 
-    const val TICKS_PER_SECOND = 12
-    private const val TICK_US = 1_000_000.0 / TICKS_PER_SECOND
+    /** How often faces are checked when only the face circle is wanted. */
+    const val FACE_TICKS = 12
 
     fun detector(): FaceDetector = FaceDetection.getClient(
         FaceDetectorOptions.Builder()
@@ -117,10 +179,19 @@ object FaceFinder {
             .build()
     )
 
-    private fun segmenter(): Segmenter = Segmentation.getClient(
+    private fun selfieSegmenter(): Segmenter = Segmentation.getClient(
         SelfieSegmenterOptions.Builder()
-            .setDetectorMode(SelfieSegmenterOptions.STREAM_MODE)
+            .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
             .enableRawSizeMask()
+            .build()
+    )
+
+    /** Google's full-body "subject" finder: finds each person (head to feet) separately. */
+    fun subjectSegmenter(): SubjectSegmenter = SubjectSegmentation.getClient(
+        SubjectSegmenterOptions.Builder()
+            .enableMultipleSubjects(
+                SubjectSegmenterOptions.SubjectResultOptions.Builder().enableConfidenceMask().build()
+            )
             .build()
     )
 
@@ -142,43 +213,160 @@ object FaceFinder {
         } catch (e: Exception) { 0 } finally { mmr.release() }
     }
 
+    /** Mask size: 320 spots on the short side, the long side to match the video. */
     fun gridSize(dispW: Int, dispH: Int): Pair<Int, Int> {
-        val gw = 180
-        val gh = (gw * dispH.toFloat() / dispW).toInt().coerceIn(60, 480)
-        return gw to gh
+        val short = 320
+        return if (dispW <= dispH) short to (short * dispH.toFloat() / dispW).roundToInt().coerceIn(short, 760)
+        else (short * dispW.toFloat() / dispH).roundToInt().coerceIn(short, 760) to short
     }
 
-    /** Copies ML Kit's person mask (0..1 per spot) into our small grid as 0 or 255. */
-    private fun maskToGrid(mask: SegmentationMask, gw: Int, gh: Int): ByteArray {
-        val buf = mask.buffer
-        buf.rewind()
-        val fb = buf.asFloatBuffer()
-        val mw = mask.width
-        val mh = mask.height
-        val out = ByteArray(gw * gh)
-        for (y in 0 until gh) {
-            val my = min(mh - 1f, (y + 0.5f) * mh / gh).toInt()
-            for (x in 0 until gw) {
-                val mx = min(mw - 1f, (x + 0.5f) * mw / gw).toInt()
-                if (fb.get(my * mw + mx) > 0.5f) out[y * gw + x] = 255.toByte()
+    /** Picture size used for finding faces and bodies (big enough for small faces far away). */
+    private fun workSize(dispW: Int, dispH: Int): Pair<Int, Int> {
+        val short = 720
+        val s = short.toFloat() / min(dispW, dispH)
+        if (s >= 1f) return dispW to dispH
+        return (dispW * s).roundToInt() to (dispH * s).roundToInt()
+    }
+
+    /** Looks at one upright picture: notes faces, and (for 2D ME) where each person is. */
+    private class Analyzer(
+        wantPeople: Boolean,
+        private var fullBody: Boolean,
+        private val gw: Int,
+        private val gh: Int,
+        workDir: File,
+    ) {
+        val detector = detector()
+        var selfie: Segmenter? = null
+        var subject: SubjectSegmenter? = if (wantPeople && fullBody) try { subjectSegmenter() } catch (e: Throwable) { null } else null
+        val people = if (wantPeople) MaskStore(File(workDir, "people_${System.nanoTime()}.bin"), gw, gh, 2) else null
+        val samples = ArrayList<FaceSample>()
+        private val plane = ByteArray(gw * gh * 2)
+        private val conf = ByteArray(gw * gh)
+        private val labels = ByteArray(gw * gh)
+        var usedFullBody = false
+            private set
+
+        init { if (subject == null) this.fullBody = false }
+
+        fun analyze(bmp: Bitmap, tick: Int, timeUs: Long) {
+            val input = InputImage.fromBitmap(bmp, 0)
+            val faces: List<Face> = Tasks.await(detector.process(input))
+            samples.add(FaceSample(timeUs, faces.map { toBox(it.boundingBox, bmp.width, bmp.height, it.trackingId ?: -1) }))
+            val store = people ?: return
+            java.util.Arrays.fill(plane, 0)
+            var done = false
+            val sub = subject
+            if (fullBody && sub != null) {
+                try {
+                    val result = Tasks.await(sub.process(input))
+                    subjectsToGrid(result.subjects, bmp.width, bmp.height)
+                    usedFullBody = true
+                    done = true
+                } catch (e: Exception) {
+                    // Model not downloaded yet, or it failed: use the fast finder for the rest of this video.
+                    fullBody = false
+                }
+            }
+            if (!done) {
+                val seg = selfie ?: selfieSegmenter().also { selfie = it }
+                val mask = Tasks.await(seg.process(input))
+                selfieToGrid(mask)
+            }
+            store.put(tick, plane)
+        }
+
+        private fun subjectsToGrid(subjects: List<com.google.mlkit.vision.segmentation.subject.Subject>, bw: Int, bh: Int) {
+            val n = gw * gh
+            val minArea = n / 1500
+            var label = 0
+            for (s in subjects.sortedByDescending { it.width * it.height }) {
+                val fb = s.confidenceMask ?: continue
+                val sx = s.startX
+                val sy = s.startY
+                val sw = s.width
+                val sh = s.height
+                if (sw <= 0 || sh <= 0) continue
+                if (label >= 254) break
+                label++
+                val gx0 = max(0, (sx.toFloat() * gw / bw).toInt())
+                val gx1 = min(gw - 1, ((sx + sw).toFloat() * gw / bw).toInt())
+                val gy0 = max(0, (sy.toFloat() * gh / bh).toInt())
+                val gy1 = min(gh - 1, ((sy + sh).toFloat() * gh / bh).toInt())
+                var count = 0
+                for (gy in gy0..gy1) {
+                    val my = ((gy + 0.5f) * bh / gh - sy).toInt().coerceIn(0, sh - 1)
+                    for (gx in gx0..gx1) {
+                        val mx = ((gx + 0.5f) * bw / gw - sx).toInt().coerceIn(0, sw - 1)
+                        val idx = my * sw + mx
+                        if (idx >= fb.limit()) continue
+                        val c = (fb.get(idx) * 255f).toInt().coerceIn(0, 255)
+                        if (c < 40) continue
+                        val i = gy * gw + gx
+                        if (c > (plane[n + i].toInt() and 0xFF)) {
+                            plane[n + i] = c.toByte()
+                            plane[i] = label.toByte()
+                            if (c >= 128) count++
+                        }
+                    }
+                }
+                if (count < minArea) {
+                    // Too small to be a person: forget it.
+                    for (i in 0 until n) if ((plane[i].toInt() and 0xFF) == label) { plane[i] = 0; plane[n + i] = 0 }
+                    label--
+                }
             }
         }
-        return out
+
+        private fun selfieToGrid(mask: SegmentationMask) {
+            val buf = mask.buffer
+            buf.rewind()
+            val fb = buf.asFloatBuffer()
+            val mw = mask.width
+            val mh = mask.height
+            for (y in 0 until gh) {
+                val my = min(mh - 1f, (y + 0.5f) * mh / gh).toInt()
+                for (x in 0 until gw) {
+                    val mx = min(mw - 1f, (x + 0.5f) * mw / gw).toInt()
+                    conf[y * gw + x] = (fb.get(my * mw + mx) * 255f).toInt().coerceIn(0, 255).toByte()
+                }
+            }
+            val n = gw * gh
+            MaskMath.label(conf, gw, gh, labels, n / 1500)
+            System.arraycopy(labels, 0, plane, 0, n)
+            System.arraycopy(conf, 0, plane, n, n)
+        }
+
+        fun close(ok: Boolean) {
+            detector.close()
+            selfie?.close()
+            subject?.close()
+            if (!ok) people?.delete()
+        }
     }
 
     /**
-     * Looks through the whole video and notes where faces are.
+     * Looks through the whole video and notes where faces are, ticksPerSecond times a second.
      * With wantPeople it also notes where people's bodies are, for the 2D ME look.
      */
-    fun scanVideo(path: String, wantPeople: Boolean, workDir: File, onProgress: (Float) -> Unit): ScanResult {
+    fun scanVideo(
+        path: String,
+        wantPeople: Boolean,
+        fullBody: Boolean,
+        ticksPerSecond: Int,
+        workDir: File,
+        onProgress: (Float) -> Unit,
+    ): ScanResult {
         return try {
-            scanWithDecoder(path, wantPeople, workDir, onProgress)
+            scanWithDecoder(path, wantPeople, fullBody, ticksPerSecond, workDir, onProgress)
         } catch (e: Exception) {
-            scanWithRetriever(path, wantPeople, workDir, onProgress)
+            scanWithRetriever(path, wantPeople, fullBody, ticksPerSecond, workDir, onProgress)
         }
     }
 
-    private fun scanWithDecoder(path: String, wantPeople: Boolean, workDir: File, onProgress: (Float) -> Unit): ScanResult {
+    private fun scanWithDecoder(
+        path: String, wantPeople: Boolean, fullBody: Boolean, tps: Int, workDir: File, onProgress: (Float) -> Unit,
+    ): ScanResult {
         val rotation = readRotation(path)
         val extractor = MediaExtractor()
         extractor.setDataSource(path)
@@ -198,21 +386,22 @@ object FaceFinder {
         val dispW = if (sideways) rawH else rawW
         val dispH = if (sideways) rawW else rawH
         val (gw, gh) = gridSize(dispW, dispH)
+        val (ww, wh) = workSize(dispW, dispH)
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
 
         val codec = MediaCodec.createDecoderByType(mime)
-        val detector = detector()
-        val seg = if (wantPeople) segmenter() else null
-        val people = if (wantPeople) MaskStore(File(workDir, "people_${System.nanoTime()}.bin"), gw, gh) else null
-        val samples = ArrayList<FaceSample>()
+        val an = Analyzer(wantPeople, fullBody, gw, gh, workDir)
+        val pixels = IntArray(ww * wh)
+        val bmp = Bitmap.createBitmap(ww, wh, Bitmap.Config.ARGB_8888)
         var ok = false
         try {
             codec.configure(format, null, null, 0)
             codec.start()
             val info = MediaCodec.BufferInfo()
             var inputDone = false
-            var nextSample = 0.0
+            var nextTick = 0L
             var gotImage = false
+            var idle = 0
             while (true) {
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(10_000)
@@ -230,31 +419,24 @@ object FaceFinder {
                 }
                 val outIdx = codec.dequeueOutputBuffer(info, 10_000)
                 if (outIdx >= 0) {
+                    idle = 0
                     val eos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                    if (info.size > 0 && info.presentationTimeUs >= nextSample) {
-                        val tick = (info.presentationTimeUs / TICK_US).toInt()
+                    val tick = (info.presentationTimeUs * tps / 1_000_000L)
+                    if (info.size > 0 && tick >= nextTick) {
                         val image = codec.getOutputImage(outIdx)
                         if (image != null) {
                             gotImage = true
-                            val input = InputImage.fromMediaImage(image, rotation)
-                            val faces: List<Face> = Tasks.await(detector.process(input))
-                            val upW = if (sideways) image.height else image.width
-                            val upH = if (sideways) image.width else image.height
-                            samples.add(FaceSample(info.presentationTimeUs, faces.map {
-                                toBox(it.boundingBox, upW, upH, it.trackingId ?: -1)
-                            }))
-                            if (seg != null && people != null) {
-                                val mask = Tasks.await(seg.process(input))
-                                people.put(tick, maskToGrid(mask, gw, gh))
-                            }
+                            Yuv.toUpright(image, rotation, ww, wh, pixels)
                             image.close()
+                            bmp.setPixels(pixels, 0, ww, 0, 0, ww, wh)
+                            an.analyze(bmp, tick.toInt(), info.presentationTimeUs)
                         }
-                        nextSample = (tick + 1) * TICK_US
+                        nextTick = tick + 1
                         if (durationUs > 0) onProgress((info.presentationTimeUs.toFloat() / durationUs).coerceIn(0f, 1f))
                     }
                     codec.releaseOutputBuffer(outIdx, false)
                     if (eos) break
-                }
+                } else if (inputDone && ++idle > 300) break
             }
             if (!gotImage) throw IllegalStateException("decoder gave no pictures")
             ok = true
@@ -262,53 +444,48 @@ object FaceFinder {
             try { codec.stop() } catch (_: Exception) {}
             codec.release()
             extractor.release()
-            detector.close()
-            seg?.close()
-            if (!ok) people?.delete()
+            an.close(ok)
+            bmp.recycle()
         }
-        return ScanResult(FaceTimeline(samples, dispW, dispH), people, dispW, dispH)
+        return ScanResult(FaceTimeline(an.samples, dispW, dispH), an.people, dispW, dispH, an.usedFullBody)
     }
 
     /** Slower backup: grab pictures one by one. */
-    private fun scanWithRetriever(path: String, wantPeople: Boolean, workDir: File, onProgress: (Float) -> Unit): ScanResult {
+    private fun scanWithRetriever(
+        path: String, wantPeople: Boolean, fullBody: Boolean, tps: Int, workDir: File, onProgress: (Float) -> Unit,
+    ): ScanResult {
         val mmr = MediaMetadataRetriever()
-        val detector = detector()
-        val seg = if (wantPeople) segmenter() else null
-        var people: MaskStore? = null
-        val samples = ArrayList<FaceSample>()
+        var an: Analyzer? = null
         var dispW = 1
         var dispH = 1
+        var ok = false
         try {
             mmr.setDataSource(path)
             val durationUs = (mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) * 1000
             var tick = 0
-            val step = if (wantPeople) 1 else 2
-            while (tick * TICK_US <= durationUs) {
-                val t = (tick * TICK_US).toLong()
-                val bmp: Bitmap? = mmr.getScaledFrameAtTime(t, MediaMetadataRetriever.OPTION_CLOSEST, 1280, 1280)
-                if (bmp != null) {
-                    dispW = bmp.width; dispH = bmp.height
-                    val input = InputImage.fromBitmap(bmp, 0)
-                    val faces = Tasks.await(detector.process(input))
-                    samples.add(FaceSample(t, faces.map { toBox(it.boundingBox, bmp.width, bmp.height, it.trackingId ?: -1) }))
-                    if (seg != null) {
-                        val store = people ?: gridSize(dispW, dispH).let { (gw, gh) ->
-                            MaskStore(File(workDir, "people_${System.nanoTime()}.bin"), gw, gh)
-                        }
-                        people = store
-                        store.put(tick, maskToGrid(Tasks.await(seg.process(input)), store.w, store.h))
-                    }
-                    bmp.recycle()
+            while (tick.toLong() * 1_000_000L / tps <= durationUs) {
+                val t = tick.toLong() * 1_000_000L / tps
+                val frame: Bitmap? = mmr.getScaledFrameAtTime(t, MediaMetadataRetriever.OPTION_CLOSEST, 1280, 1280)
+                if (frame != null) {
+                    dispW = frame.width; dispH = frame.height
+                    val a = an ?: gridSize(dispW, dispH).let { (gw, gh) -> Analyzer(wantPeople, fullBody, gw, gh, workDir) }
+                    an = a
+                    val (ww, wh) = workSize(frame.width, frame.height)
+                    val work = if (ww != frame.width) Bitmap.createScaledBitmap(frame, ww, wh, true) else frame
+                    a.analyze(work, tick, t)
+                    if (work !== frame) work.recycle()
+                    frame.recycle()
                 }
                 if (durationUs > 0) onProgress(t.toFloat() / durationUs)
-                tick += step
+                tick++
             }
+            ok = true
         } finally {
             mmr.release()
-            detector.close()
-            seg?.close()
+            an?.close(ok)
         }
-        return ScanResult(FaceTimeline(samples, dispW, dispH), people, dispW, dispH)
+        val a = an
+        return ScanResult(FaceTimeline(a?.samples ?: emptyList(), dispW, dispH), a?.people, dispW, dispH, a?.usedFullBody ?: false)
     }
 
     /** Keeps the bigger faces first so the 6 circle slots go to the most visible ones. */
