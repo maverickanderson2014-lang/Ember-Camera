@@ -34,8 +34,8 @@ object Settings {
         "Uses Samsung's own multi-shot processing. HDR keeps bright skies and dark shadows, NIGHT stacks shots for clean low light, PORTRAIT blurs the background.")
     val FORMAT = Setting("format", "FORMAT", listOf("JPEG", "ULTRA HDR", "RAW + JPEG"), PHOTO,
         "ULTRA HDR photos glow brighter on HDR screens. RAW + JPEG also saves a DNG file with all the sensor data for editing in Lightroom or Snapseed.")
-    val SIZE = Setting("size", "PHOTO SIZE", listOf("MAXIMUM", "STANDARD"), PHOTO,
-        "MAXIMUM uses the biggest size the camera gives apps (it can be slower to take).")
+    val SIZE = Setting("size", "PHOTO SIZE", listOf("STANDARD", "MAXIMUM"), PHOTO,
+        "MAXIMUM asks for the biggest size the camera gives apps (up to 50 MP on some lenses). It is slower, and very big photos may save without the look.")
     val JPEG = Setting("jpegq", "JPEG QUALITY", listOf("100", "95", "90"), PHOTO,
         "100 keeps the most detail. Lower numbers make smaller files.")
     val DETAIL = Setting("detail", "DETAIL", listOf("STANDARD", "CRISP", "CLEAN"), PHOTO,

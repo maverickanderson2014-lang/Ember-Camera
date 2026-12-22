@@ -141,16 +141,9 @@ object Yuv {
             val uy = min(uh - 1, ((oy + 0.5f) * uh / outH).toInt())
             for (ox in 0 until outW) {
                 val ux = min(uw - 1, ((ox + 0.5f) * uw / outW).toInt())
-                var rx: Int
-                var ry: Int
-                when (rotation) {
-                    90 -> { rx = uy; ry = rh - 1 - ux }
-                    180 -> { rx = rw - 1 - ux; ry = rh - 1 - uy }
-                    270 -> { rx = rw - 1 - uy; ry = ux }
-                    else -> { rx = ux; ry = uy }
-                }
-                rx += crop.left
-                ry += crop.top
+                val packed = MaskMath.uprightToRaw(rotation, ux, uy, rw, rh)
+                val rx = (packed shr 32).toInt() + crop.left
+                val ry = packed.toInt() + crop.top
                 val yv = (yB.get(min(yLim, ry * yRow + rx * yPix + hi)).toInt() and 0xFF) - 16
                 val cu = (uB.get(min(uLim, (ry / 2) * uRow + (rx / 2) * uPix + hi)).toInt() and 0xFF) - 128
                 val cv = (vB.get(min(vLim, (ry / 2) * vRow + (rx / 2) * vPix + hi)).toInt() and 0xFF) - 128

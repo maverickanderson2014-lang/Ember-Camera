@@ -162,7 +162,7 @@ class LookShaderProgram(private val plan: VideoPlan, private val useHdr: Boolean
         val wasNext = nextLoaded
         lastTick = tick
         heldTimeUs = tick * 1_000_000L / plan.bodyRate
-        val held = body.atOrBefore(tick)
+        val held = body.atOrBefore(tick) ?: body.get(tick + 1)
         if (held == null) { bodyReady = false; return }
         if (wasNext == tick) {
             // The "next" mask we already loaded is now the held one.

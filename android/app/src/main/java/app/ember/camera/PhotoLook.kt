@@ -22,29 +22,36 @@ import kotlin.math.sin
 
 object PhotoLook {
 
-    /** Grades every pixel, using all the phone's cores. */
+    /** Grades every pixel, using all the phone's cores, a band of rows at a time (so big photos fit in memory). */
     suspend fun grade(bmp: Bitmap, look: Look) = withContext(Dispatchers.Default) {
         val w = bmp.width
         val h = bmp.height
-        val px = IntArray(w * h)
-        bmp.getPixels(px, 0, w, 0, 0, w, h)
+        val band = max(1, (4_000_000 / w))
         val parts = 8
-        coroutineScope {
-            (0 until parts).map { p ->
-                async {
-                    val y0 = h * p / parts
-                    val y1 = h * (p + 1) / parts
-                    for (y in y0 until y1) {
-                        val v = y.toFloat() / h
-                        val row = y * w
-                        for (x in 0 until w) {
-                            px[row + x] = look.gradePixel(px[row + x], x.toFloat() / w, v, noise(x, y))
+        var y0 = 0
+        while (y0 < h) {
+            val rows = min(band, h - y0)
+            val px = IntArray(w * rows)
+            bmp.getPixels(px, 0, w, 0, y0, w, rows)
+            coroutineScope {
+                (0 until parts).map { p ->
+                    async {
+                        val r0 = rows * p / parts
+                        val r1 = rows * (p + 1) / parts
+                        for (r in r0 until r1) {
+                            val y = y0 + r
+                            val v = y.toFloat() / h
+                            val row = r * w
+                            for (x in 0 until w) {
+                                px[row + x] = look.gradePixel(px[row + x], x.toFloat() / w, v, noise(x, y))
+                            }
                         }
                     }
-                }
-            }.awaitAll()
+                }.awaitAll()
+            }
+            bmp.setPixels(px, 0, w, 0, y0, w, rows)
+            y0 += rows
         }
-        bmp.setPixels(px, 0, w, 0, 0, w, h)
     }
 
     private fun noise(x: Int, y: Int): Float {

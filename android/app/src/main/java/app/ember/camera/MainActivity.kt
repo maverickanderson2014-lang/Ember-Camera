@@ -159,6 +159,7 @@ class MainActivity : ComponentActivity() {
     private var captureFormat = ImageCapture.OUTPUT_FORMAT_JPEG
     private var hdrVideoOn = false
     private var countdown: Runnable? = null
+    private var rebindAfterRecording = false
 
     // ---------- views ----------
     private lateinit var root: FrameLayout
@@ -685,7 +686,7 @@ class MainActivity : ComponentActivity() {
             val res = ResolutionSelector.Builder()
                 .setAspectRatioStrategy(ratio)
                 .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
-            if (Settings[Settings.SIZE] == 0) res.setAllowedResolutionMode(ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE)
+            if (Settings[Settings.SIZE] == 1 && activeExtension == ExtensionMode.NONE) res.setAllowedResolutionMode(ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE)
             val ib = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                 .setJpegQuality(jpegQuality())
@@ -716,10 +717,18 @@ class MainActivity : ComponentActivity() {
                     toast("${qualityNames[qualityIndex]} isn't available here, using HD 30")
                     qualityIndex = 3; savePrefs(); refreshAll(); bindCamera(); return
                 }
-                !videoMode && (activeExtension != ExtensionMode.NONE || captureFormat != ImageCapture.OUTPUT_FORMAT_JPEG || Settings[Settings.SIZE] == 0) -> {
-                    toast("That photo setting didn't work on this camera, back to standard")
-                    Settings.set(Settings.PROCESS, 0); Settings.set(Settings.FORMAT, 0); Settings.set(Settings.SIZE, 1)
-                    bindCamera(); return
+                // Undo the riskiest photo setting first, one at a time.
+                !videoMode && Settings[Settings.SIZE] == 1 && activeExtension == ExtensionMode.NONE -> {
+                    toast("MAXIMUM photo size didn't work here, using STANDARD")
+                    Settings.set(Settings.SIZE, 0); bindCamera(); return
+                }
+                !videoMode && captureFormat != ImageCapture.OUTPUT_FORMAT_JPEG -> {
+                    toast("${Settings.text(Settings.FORMAT)} didn't work here, using JPEG")
+                    Settings.set(Settings.FORMAT, 0); bindCamera(); return
+                }
+                !videoMode && activeExtension != ExtensionMode.NONE -> {
+                    toast("${Settings.text(Settings.PROCESS)} processing didn't start here, using STANDARD")
+                    Settings.set(Settings.PROCESS, 0); bindCamera(); return
                 }
             }
             toast("Camera couldn't start: ${e.message}")
@@ -1190,6 +1199,7 @@ class MainActivity : ComponentActivity() {
                     timerView.visibility = View.GONE
                     recording = null
                     refreshAll()
+                    if (rebindAfterRecording) { rebindAfterRecording = false; bindCamera() }
                     if (!event.hasError() || event.error == VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE) {
                         onVideoRecorded(file, recordLook, recordHideFaces, recordMe, fpsAtStart)
                     } else {
@@ -1449,7 +1459,7 @@ class MainActivity : ComponentActivity() {
                 if (s == Settings.FORMAT && Settings[s] == 2) toast("Each photo also saves a .dng RAW file in DCIM/Ember")
             }
             Settings.HDR_VIDEO, Settings.BITRATE, Settings.STAB -> {
-                if (videoMode && recording == null) bindCamera()
+                if (videoMode && recording == null) bindCamera() else if (recording != null) rebindAfterRecording = true
                 if (s == Settings.HDR_VIDEO && Settings[s] == 1) toast("HDR stays HDR with the NATURAL look. Other looks, faces and 2D ME save a normal video.")
             }
             Settings.FINDER -> prepareFullBodyFinder()

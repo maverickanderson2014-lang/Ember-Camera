@@ -157,6 +157,23 @@ object Tracker {
 object MaskMath {
 
     /**
+     * A spot in the upright picture -> the same spot in the stored (sideways) video picture.
+     * rotation is how far the stored picture must turn clockwise to stand upright.
+     * Returns x in the high 32 bits and y in the low 32 bits.
+     */
+    fun uprightToRaw(rotation: Int, ux: Int, uy: Int, rw: Int, rh: Int): Long {
+        val rx: Int
+        val ry: Int
+        when (rotation) {
+            90 -> { rx = uy; ry = rh - 1 - ux }
+            180 -> { rx = rw - 1 - ux; ry = rh - 1 - uy }
+            270 -> { rx = rw - 1 - uy; ry = ux }
+            else -> { rx = ux; ry = uy }
+        }
+        return (rx.toLong() shl 32) or (ry.toLong() and 0xFFFFFFFFL)
+    }
+
+    /**
      * Numbers each separate blob where conf is over the line (each person, if they aren't touching).
      * Blobs smaller than minArea are dropped. Writes 1..254 into labels. Returns how many.
      */
@@ -282,6 +299,21 @@ object MaskMath {
         return out
     }
 
+    /** Moves the whole mask by (dx, dy) spots. */
+    fun shift(src: ByteArray, w: Int, h: Int, dx: Int, dy: Int): ByteArray {
+        if (dx == 0 && dy == 0) return src.copyOf()
+        val out = ByteArray(w * h)
+        for (y in 0 until h) {
+            val sy = y - dy
+            if (sy !in 0 until h) continue
+            for (x in 0 until w) {
+                val sx = x - dx
+                if (sx in 0 until w) out[y * w + x] = src[sy * w + sx]
+            }
+        }
+        return out
+    }
+
     fun area(mask: ByteArray, line: Int = 128): Int {
         var n = 0
         for (b in mask) if ((b.toInt() and 0xFF) >= line) n++
@@ -315,6 +347,7 @@ object BodyMaker {
         var curRaw: ByteArray? = null
         var curTick = -1
         var lastChosen: ByteArray? = null
+        var lastFace: FaceBox? = null
         var made = 0
         var heldFor = 0
 
@@ -328,20 +361,30 @@ object BodyMaker {
             if (people.maxTick > 0) onProgress(tick.toFloat() / people.maxTick)
             val data = people.get(tick)
             var mine: ByteArray? = null
+            var face: FaceBox? = null
             if (data != null) {
                 val timeUs = tick * 1_000_000L / ticksPerSecond
-                val face = nearestFace(myFaces, timeUs, 1_000_000L / ticksPerSecond * 2 + 50_000)
+                face = nearestFace(myFaces, timeUs, 1_000_000L / ticksPerSecond * 2 + 50_000)
                 mine = pickMine(data, w, h, face, lastChosen)
-                if (mine != null && face != null) {
-                    val s = min(w, h).toFloat()
-                    MaskMath.addDisk(mine, w, h, face.cx * w, face.cy * h, face.r * s * 1.08f)
-                }
             }
-            if (mine == null && lastChosen != null && heldFor < 2 && data != null) {
-                // Lost you for a moment (a blurry frame): keep the last shape for a tick or two.
-                mine = lastChosen.copyOf(); heldFor++
+            val prevShape = lastChosen
+            if (mine == null && prevShape != null && heldFor < 2 && data != null) {
+                // Lost your body for a moment (a blurry frame): keep the last shape for a tick or two,
+                // moved along with your face if we can still see it.
+                val lf = lastFace
+                mine = if (face != null && lf != null) {
+                    MaskMath.shift(prevShape, w, h, ((face.cx - lf.cx) * w).roundToInt(), ((face.cy - lf.cy) * h).roundToInt())
+                } else prevShape.copyOf()
+                heldFor++
             } else if (mine != null) heldFor = 0
-            if (mine != null) lastChosen = mine
+            if (mine != null && face != null) {
+                val s = min(w, h).toFloat()
+                MaskMath.addDisk(mine, w, h, face.cx * w, face.cy * h, face.r * s * 1.08f)
+            }
+            if (mine != null) {
+                lastChosen = mine
+                if (face != null) lastFace = face
+            }
 
             // Emit the tick before this one, now that we know the one after it.
             if (curRaw != null) emit(prevRaw, curRaw, mine, curTick)
