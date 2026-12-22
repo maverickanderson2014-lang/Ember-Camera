@@ -239,6 +239,7 @@ object FaceFinder {
         private val labels = ByteArray(gw * gh)
         var usedFullBody = false
             private set
+        private var emptyWithFaces = 0
 
         init { if (subject == null) this.fullBody = false }
 
@@ -253,9 +254,15 @@ object FaceFinder {
             if (fullBody && sub != null) {
                 try {
                     val result = Tasks.await(sub.process(input))
-                    subjectsToGrid(result.subjects, bmp.width, bmp.height)
-                    usedFullBody = true
-                    done = true
+                    if (result.subjects.isNotEmpty() || faces.isEmpty()) {
+                        subjectsToGrid(result.subjects, bmp.width, bmp.height)
+                        if (result.subjects.isNotEmpty()) usedFullBody = true
+                        done = true
+                        emptyWithFaces = 0
+                    } else if (++emptyWithFaces >= 3 && !usedFullBody) {
+                        // A face but never a body: the model is probably still downloading.
+                        fullBody = false
+                    }
                 } catch (e: Exception) {
                     // Model not downloaded yet, or it failed: use the fast finder for the rest of this video.
                     fullBody = false

@@ -178,6 +178,8 @@ class AssistView(context: Context) : View(context) {
     var overlay: android.graphics.Bitmap? = null
     var histogram: IntArray? = null
     var levelOn = false
+    /** How far down from the top of the preview the histogram sits, in pixels. */
+    var histTop = 0f
     /** Which way the horizon runs across the screen, in degrees, or NaN when the phone faces up or down. */
     var roll = Float.NaN
     private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
@@ -212,7 +214,7 @@ class AssistView(context: Context) : View(context) {
             val w = 112f * d
             val hh = 50f * d
             val x0 = 12f * d
-            val y0 = height - hh - 12f * d
+            val y0 = histTop + 10f * d
             canvas.drawRoundRect(x0 - 4 * d, y0 - 4 * d, x0 + w + 4 * d, y0 + hh + 4 * d, 8 * d, 8 * d, histBg)
             val max = (h.maxOrNull() ?: 1).coerceAtLeast(1)
             val bw = w / h.size

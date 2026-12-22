@@ -485,6 +485,7 @@ class MainActivity : ComponentActivity() {
         moreBtn.setTextColor(dim)
         gridView.visibility = if (Settings.on(Settings.GRID)) View.VISIBLE else View.GONE
         assistView.levelOn = Settings.on(Settings.LEVEL)
+        assistView.histTop = if (videoMode) dp(52f).toFloat() else 0f
         facesBtn.text = if (hideFaces) "FACES ●" else "FACES ○"
         facesBtn.setTextColor(if (hideFaces) CORAL else dim)
         meBtn.text = if (meMode) "2D ME ●" else "2D ME ○"
