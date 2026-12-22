@@ -46,6 +46,7 @@ dependencies {
     implementation("androidx.media3:media3-effect:$m3")
     implementation("androidx.media3:media3-common:$m3")
     implementation("com.google.mlkit:face-detection:16.1.7")
+    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-ktx:1.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")

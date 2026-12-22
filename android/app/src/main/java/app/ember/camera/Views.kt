@@ -113,3 +113,58 @@ class FocusView(context: Context) : View(context) {
         canvas.drawRect(x0 - s, y0 - s, x0 + s, y0 + s, paint)
     }
 }
+
+/** Shows one frame with everyone's face ringed and numbered; tap a face to pick it. */
+class PickView(
+    context: Context,
+    private val frame: android.graphics.Bitmap,
+    private val faces: List<FaceBox>,
+    private val onPick: (Int) -> Unit,
+) : View(context) {
+    private val dst = RectF()
+    private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = CORAL }
+    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE; textAlign = Paint.Align.CENTER; isFakeBoldText = true
+    }
+    private val badge = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = CORAL }
+    private var picked = false
+
+    override fun onDraw(canvas: Canvas) {
+        val scale = min(width.toFloat() / frame.width, height.toFloat() / frame.height)
+        val w = frame.width * scale
+        val h = frame.height * scale
+        dst.set((width - w) / 2f, (height - h) / 2f, (width + w) / 2f, (height + h) / 2f)
+        canvas.drawBitmap(frame, null, dst, null)
+        val d = resources.displayMetrics.density
+        ring.strokeWidth = 3f * d
+        text.textSize = 14f * d
+        faces.forEachIndexed { i, f ->
+            val cx = dst.left + f.cx * w
+            val cy = dst.top + f.cy * h
+            val r = f.r * min(w, h)
+            canvas.drawCircle(cx, cy, r, ring)
+            val bx = cx
+            val by = cy - r - 14f * d
+            canvas.drawCircle(bx, by, 12f * d, badge)
+            canvas.drawText("${i + 1}", bx, by + 5f * d, text)
+        }
+    }
+
+    override fun onTouchEvent(event: android.view.MotionEvent): Boolean {
+        if (event.action != android.view.MotionEvent.ACTION_UP || picked) return true
+        val w = dst.width()
+        val h = dst.height()
+        var best: FaceBox? = null
+        var bestD = Float.MAX_VALUE
+        for (f in faces) {
+            val dd = kotlin.math.hypot(event.x - (dst.left + f.cx * w), event.y - (dst.top + f.cy * h))
+            if (dd < bestD) { bestD = dd; best = f }
+        }
+        val b = best ?: return true
+        if (bestD < b.r * min(w, h) * 2.5f) {
+            picked = true
+            onPick(b.track)
+        }
+        return true
+    }
+}

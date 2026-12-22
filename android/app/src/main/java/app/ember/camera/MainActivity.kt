@@ -96,6 +96,7 @@ class MainActivity : ComponentActivity() {
     private var backCamera = true
     private var lookIndex = 0
     private var hideFaces = false
+    private var meMode = false
     private var showGrid = false
     private var qualityIndex = 0
     private var flashIndex = 0
@@ -134,6 +135,7 @@ class MainActivity : ComponentActivity() {
     private var recordFile: File? = null
     private var recordLook: Look = Looks.all[0]
     private var recordHideFaces = false
+    private var recordMe = false
     private var recordFps = 30
 
     // ---------- views ----------
@@ -148,6 +150,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var qualityBtn: TextView
     private lateinit var gridBtn: TextView
     private lateinit var facesBtn: TextView
+    private lateinit var meBtn: TextView
     private lateinit var proBtn: TextView
     private lateinit var timerView: TextView
     private lateinit var statusView: TextView
@@ -203,6 +206,7 @@ class MainActivity : ComponentActivity() {
         prefs = getSharedPreferences("ember", MODE_PRIVATE)
         lookIndex = prefs.getInt("look", 0).coerceIn(0, Looks.all.size - 1)
         hideFaces = prefs.getBoolean("faces", false)
+        meMode = prefs.getBoolean("me", false)
         showGrid = prefs.getBoolean("grid", false)
         qualityIndex = prefs.getInt("quality", 0).coerceIn(0, qualityNames.size - 1)
         videoMode = prefs.getBoolean("video", false)
@@ -228,7 +232,7 @@ class MainActivity : ComponentActivity() {
 
     private fun savePrefs() {
         prefs.edit()
-            .putInt("look", lookIndex).putBoolean("faces", hideFaces).putBoolean("grid", showGrid)
+            .putInt("look", lookIndex).putBoolean("faces", hideFaces).putBoolean("me", meMode).putBoolean("grid", showGrid)
             .putInt("quality", qualityIndex).putBoolean("video", videoMode).putBoolean("originals", keepOriginals)
             .apply()
     }
@@ -276,8 +280,11 @@ class MainActivity : ComponentActivity() {
         qualityBtn = label("4K 30")
         gridBtn = label("GRID")
         facesBtn = label("FACES")
+        meBtn = label("2D ME")
         proBtn = label("PRO")
-        listOf(flashBtn, qualityBtn, gridBtn, facesBtn, proBtn).forEach {
+        listOf(flashBtn, qualityBtn, gridBtn, facesBtn, meBtn, proBtn).forEach {
+            it.textSize = 11f
+            it.setPadding(dp(4f), dp(8f), dp(4f), dp(8f))
             topBar.addView(it, LinearLayout.LayoutParams(0, -2, 1f))
         }
         flashBtn.setOnClickListener { cycleFlash() }
@@ -290,6 +297,10 @@ class MainActivity : ComponentActivity() {
         facesBtn.setOnClickListener {
             hideFaces = !hideFaces; savePrefs(); refreshAll()
             toast(if (hideFaces) "Faces will be covered with the orange circle after you shoot" else "Face circle off")
+        }
+        meBtn.setOnClickListener {
+            meMode = !meMode; savePrefs(); refreshAll()
+            toast(if (meMode) "After you record, your body turns into a choppy 2D drawing and your face gets the orange circle" else "2D ME off")
         }
         proBtn.setOnClickListener { proPanel.visibility = if (proPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE; refreshAll() }
         root.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
@@ -411,6 +422,9 @@ class MainActivity : ComponentActivity() {
         gridView.visibility = if (showGrid) View.VISIBLE else View.GONE
         facesBtn.text = if (hideFaces) "FACES ●" else "FACES ○"
         facesBtn.setTextColor(if (hideFaces) CORAL else dim)
+        meBtn.text = if (meMode) "2D ME ●" else "2D ME ○"
+        meBtn.setTextColor(if (meMode) CORAL else dim)
+        meBtn.visibility = if (videoMode) View.VISIBLE else View.GONE
         proBtn.setTextColor(if (proPanel.visibility == View.VISIBLE || isManual()) CORAL else dim)
         lookChips.forEachIndexed { i, chip -> chip.setTextColor(if (i == lookIndex) CORAL else dim) }
         photoTab.setTextColor(if (!videoMode) Color.WHITE else dim)
@@ -884,6 +898,7 @@ class MainActivity : ComponentActivity() {
         recordFile = file
         recordLook = Looks.all[lookIndex]
         recordHideFaces = hideFaces
+        recordMe = meMode
         var pending = vc.output.prepareRecording(this, FileOutputOptions.Builder(file).build())
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             pending = pending.withAudioEnabled()
@@ -905,7 +920,7 @@ class MainActivity : ComponentActivity() {
                     recording = null
                     refreshAll()
                     if (!event.hasError() || event.error == VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE) {
-                        onVideoRecorded(file, recordLook, recordHideFaces)
+                        onVideoRecorded(file, recordLook, recordHideFaces, recordMe)
                     } else {
                         toast("Video didn't save (error ${event.error})")
                         file.delete()
@@ -922,12 +937,12 @@ class MainActivity : ComponentActivity() {
     }
 
     /** After recording: find faces, bake in the look and circles, then save. */
-    private fun onVideoRecorded(file: File, look: Look, faces: Boolean) {
+    private fun onVideoRecorded(file: File, look: Look, faces: Boolean, me: Boolean) {
         jobsWaiting++
         lifecycleScope.launch {
             jobLock.withLock {
                 try {
-                    processVideo(file, look, faces)
+                    processVideo(file, look, faces, me)
                 } finally {
                     jobsWaiting--
                     if (jobsWaiting == 0) {
@@ -939,41 +954,84 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private suspend fun processVideo(file: File, look: Look, faces: Boolean) {
-        if (look.isClean && !faces) {
-            val uri = withContext(Dispatchers.IO) { MediaSaver.saveVideo(this@MainActivity, file) }
-            setLast(uri, true, videoThumb(file))
-            file.delete()
+    private suspend fun processVideo(file: File, look: Look, faces: Boolean, me: Boolean) {
+        if (look.isClean && !faces && !me) {
+            saveUntouched(file)
             return
         }
+        var people: MaskStore? = null
+        var body: MaskStore? = null
         try {
             val rotation = FaceFinder.readRotation(file.absolutePath)
-            var timeline: FaceTimeline? = null
-            if (faces) {
-                setStatus("Finding faces 0%")
-                timeline = withContext(Dispatchers.Default) {
-                    FaceFinder.scanVideo(file.absolutePath) { p ->
-                        runOnUiThread { setStatus("Finding faces ${(p * 100).toInt()}%") }
+            var drawFaces: FaceTimeline? = null
+            var dispW = 1
+            var dispH = 1
+            if (faces || me) {
+                val label = if (me) "Finding you" else "Finding faces"
+                setStatus("$label 0%")
+                val scan = withContext(Dispatchers.Default) {
+                    FaceFinder.scanVideo(file.absolutePath, me, cacheDir) { p ->
+                        runOnUiThread { setStatus("$label ${(p * 100).toInt()}%") }
                     }
                 }
-                if (!timeline.hasFaces) {
-                    toast("No faces found in that video")
-                    timeline = null
+                people = scan.people
+                dispW = scan.displayW
+                dispH = scan.displayH
+                val tracked = Tracker.assign(scan.timeline.samples)
+                val timeline = FaceTimeline(tracked, scan.displayW, scan.displayH)
+
+                val meTracks: Set<Int>? = if (me) {
+                    val list = Tracker.people(tracked)
+                    if (list.isEmpty()) toast("Couldn't find a face to know which person is you")
+                    val chosen = when {
+                        list.isEmpty() -> null
+                        list.size == 1 -> list[0].track
+                        else -> askWhichIsYou(file, tracked, list)
+                    }
+                    if (chosen != null) Tracker.joinMe(tracked, chosen) else null
+                } else null
+
+                val ppl = people
+                if (meTracks != null && ppl != null) {
+                    setStatus("Drawing you 0%")
+                    val out = MaskStore(File(cacheDir, "me_${System.nanoTime()}.bin"), ppl.w, ppl.h)
+                    val made = withContext(Dispatchers.Default) {
+                        BodyMaker.build(ppl, tracked, meTracks, out) { p ->
+                            runOnUiThread { setStatus("Drawing you ${(p * 100).toInt()}%") }
+                        }
+                    }
+                    if (made > 0) body = out else { out.delete(); toast("Couldn't find your body in that video") }
+                }
+
+                drawFaces = when {
+                    faces -> timeline
+                    meTracks != null -> {
+                        val mine: Set<Int> = meTracks
+                        FaceTimeline(tracked.map { s -> FaceSample(s.timeUs, s.faces.filter { it.track in mine }) }, scan.displayW, scan.displayH)
+                    }
+                    else -> null
+                }
+                if (drawFaces?.hasFaces != true) {
+                    if (faces && !me) toast("No faces found in that video")
+                    drawFaces = null
                 }
             }
-            if (look.isClean && timeline == null) {
-                val uri = withContext(Dispatchers.IO) { MediaSaver.saveVideo(this@MainActivity, file) }
-                setLast(uri, true, videoThumb(file))
-                file.delete()
+            if (look.isClean && drawFaces == null && body == null) {
+                saveUntouched(file)
                 return
             }
             val out = File(cacheDir, "out_${MediaSaver.stamp()}.mp4")
-            val what = if (timeline != null) "Hiding faces" else "Applying ${look.name.lowercase()}"
+            val what = when {
+                body != null -> "Drawing you in 2D"
+                drawFaces != null -> "Hiding faces"
+                else -> "Applying ${look.name.lowercase()}"
+            }
             setStatus("$what 0%")
             val bitrate = videoBitrate(file)
+            val plan = VideoPlan(look, drawFaces, body, rotation, dispW, dispH)
             val error = suspendCancellableCoroutine<Throwable?> { cont ->
                 VideoProcessor.process(
-                    this, file, out, look, timeline, rotation, bitrate,
+                    this, file, out, plan, bitrate,
                     onProgress = { setStatus("$what $it%") },
                     onDone = { if (cont.isActive) cont.resume(it) },
                 )
@@ -988,10 +1046,60 @@ class MainActivity : ComponentActivity() {
             file.delete()
         } catch (e: Throwable) {
             // Never lose the clip: save the untouched recording instead.
-            val uri = withContext(Dispatchers.IO) { MediaSaver.saveVideo(this@MainActivity, file) }
-            setLast(uri, true, videoThumb(file))
-            file.delete()
+            saveUntouched(file)
             toast("Saved the video without the look (${e.javaClass.simpleName}: ${e.message?.take(60)})")
+        } finally {
+            people?.delete()
+            body?.delete()
+        }
+    }
+
+    private suspend fun saveUntouched(file: File) {
+        val uri = withContext(Dispatchers.IO) { MediaSaver.saveVideo(this@MainActivity, file) }
+        setLast(uri, true, videoThumb(file))
+        file.delete()
+    }
+
+    /** Shows a frame with everyone's face numbered and waits for a tap on yours. */
+    private suspend fun askWhichIsYou(file: File, tracked: List<FaceSample>, people: List<Tracker.Person>): Int? {
+        val wanted = people.map { it.track }.toSet()
+        // The moment where the most of these people are on screen at once.
+        val best = tracked.maxByOrNull { s -> s.faces.count { it.track in wanted } * 10 + s.faces.sumOf { it.r.toDouble() } }
+            ?: return people[0].track
+        val shown = best.faces.filter { it.track in wanted }
+        if (shown.size <= 1) return people[0].track
+        val frame = withContext(Dispatchers.IO) {
+            val mmr = MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(file.absolutePath)
+                mmr.getScaledFrameAtTime(best.timeUs, MediaMetadataRetriever.OPTION_CLOSEST, 1280, 1280)
+            } catch (e: Exception) { null } finally { mmr.release() }
+        } ?: return people[0].track
+        setStatus(null)
+        return suspendCancellableCoroutine { cont ->
+            val overlay = FrameLayout(this).apply { setBackgroundColor(Color.argb(240, 0, 0, 0)); isClickable = true }
+            val title = label("TAP YOUR FACE", 14f).apply { setTextColor(CORAL) }
+            val hint = label("so only you get drawn in 2D", 11f, bold = false)
+            val skip = label("I'M NOT IN THIS VIDEO", 11f)
+            val pick = PickView(this, frame, shown) { track ->
+                root.removeView(overlay)
+                if (cont.isActive) cont.resume(track)
+            }
+            skip.setOnClickListener {
+                root.removeView(overlay)
+                if (cont.isActive) cont.resume(null)
+            }
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(16f), insetTop + dp(16f), dp(16f), insetBottom + dp(16f))
+            }
+            col.addView(title)
+            col.addView(hint)
+            col.addView(pick, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(10f); bottomMargin = dp(10f) })
+            col.addView(skip)
+            overlay.addView(col, FrameLayout.LayoutParams(-1, -1))
+            root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
         }
     }
 
