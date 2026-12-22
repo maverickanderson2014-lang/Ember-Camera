@@ -12,6 +12,8 @@ android {
         targetSdk = 34
         versionCode = runNo
         versionName = "1.$runNo"
+        // The S25 (and every recent phone) is 64-bit ARM, so skip the other chip types to keep the app small.
+        ndk { abiFilters += listOf("arm64-v8a") }
     }
     signingConfigs {
         create("rel") {
