@@ -37,12 +37,15 @@ android {
     lint { abortOnError = false; checkReleaseBuilds = false }
 }
 dependencies {
-    val cx = "1.4.0"
+    val cx = "1.5.1"
     implementation("androidx.camera:camera-core:$cx")
     implementation("androidx.camera:camera-camera2:$cx")
     implementation("androidx.camera:camera-lifecycle:$cx")
     implementation("androidx.camera:camera-video:$cx")
     implementation("androidx.camera:camera-view:$cx")
+    implementation("androidx.camera:camera-extensions:$cx")
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
+    implementation("com.google.android.gms:play-services-mlkit-subject-segmentation:16.0.0-beta1")
     val m3 = "1.4.1"
     implementation("androidx.media3:media3-transformer:$m3")
     implementation("androidx.media3:media3-effect:$m3")
